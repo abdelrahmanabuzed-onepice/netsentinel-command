@@ -123,6 +123,8 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
   margin-bottom: 0.75rem;
   border-bottom: 1px solid var(--border-muted);
   padding-bottom: 0.5rem;

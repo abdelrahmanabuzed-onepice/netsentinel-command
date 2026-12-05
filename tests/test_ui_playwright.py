@@ -223,7 +223,7 @@ def test_obsidian_hud_e2e_tabs_full_sweep_history_and_report(
         page.fill("#full-domain", "example.test")
         page.fill("#full-tls-port", "443")
         page.fill("#full-http-url", http_test_server["url"])
-        page.fill("#full-timeout", "1.5")
+        page.fill("#full-timeout", "1.25")
         page.locator('#form-full button[type="submit"]').click()
         page.wait_for_function(
             "() => document.getElementById('kpi-mode').textContent === 'FULL'"
@@ -260,9 +260,11 @@ def test_obsidian_hud_e2e_tabs_full_sweep_history_and_report(
         assert page.locator("#history-body img").count() == 0
         assert page.evaluate("() => window.__xss || null") is None
 
-        # Verify zero horizontal overflow on desktop & mobile viewports
+        # Verify zero horizontal overflow on desktop & mobile viewports (with export-bar visible)
         _assert_no_horizontal_overflow(page)
         page.set_viewport_size({"width": 390, "height": 844})
+        _assert_no_horizontal_overflow(page)
+        page.set_viewport_size({"width": 320, "height": 568})
         _assert_no_horizontal_overflow(page)
         page.set_viewport_size({"width": 1280, "height": 800})
 
@@ -319,8 +321,18 @@ def test_obsidian_hud_e2e_tabs_full_sweep_history_and_report(
         _assert_no_horizontal_overflow(report_page)
         report_page.set_viewport_size({"width": 390, "height": 844})
         _assert_no_horizontal_overflow(report_page)
+        report_page.set_viewport_size({"width": 320, "height": 568})
+        _assert_no_horizontal_overflow(report_page)
 
         report_page.close()
+
+        # Verify clicking HTML export directly from a history table row works cleanly
+        with page.expect_popup() as hist_popup_info:
+            page.locator('#history-body tr').first.locator('a', has_text="HTML").click()
+        hist_report_page = hist_popup_info.value
+        hist_report_page.wait_for_load_state("networkidle")
+        assert "NetSentinel Command" in hist_report_page.title()
+        hist_report_page.close()
 
         # Verify Full Sweep with optional fields left blank (ports + latency only)
         page.fill("#full-domain", "")
@@ -333,6 +345,33 @@ def test_obsidian_hud_e2e_tabs_full_sweep_history_and_report(
         assert page.locator("#kpi-mode").text_content() == "FULL"
         assert page.locator("#kpi-score").text_content() == "OK"
 
+        # Verify public IP entered in HUD is masked in #kpi-target (uses backend sanitized target)
+        with patch(
+            "netsentinel.web.scan_ports",
+            return_value={
+                "target": "[REDACTED-IP]",
+                "resolved_ip": "[REDACTED-IP]",
+                "error": None,
+                "total_scanned": 1,
+                "open_count": 0,
+                "closed_count": 1,
+                "filtered_count": 0,
+                "duration_ms": 1.0,
+                "open_ports": [],
+                "results": [],
+            },
+        ):
+            page.locator('button.tab-btn[data-mode="ports"]').click()
+            page.fill("#ports-host", "198.51.100.77")
+            page.fill("#ports-spec", "80")
+            page.locator('#form-ports button[type="submit"]').click()
+            page.wait_for_function(
+                "() => document.getElementById('kpi-target').textContent === '[REDACTED-IP]'"
+            )
+            assert "198.51.100.77" not in (
+                page.locator("#kpi-target").text_content() or ""
+            )
+
         browser.close()
 
     assert console_errors == [], f"HUD console errors: {console_errors}"
@@ -343,9 +382,11 @@ def test_obsidian_hud_e2e_tabs_full_sweep_history_and_report(
 
 def test_obsidian_hud_error_handling_no_uncaught_page_errors(
     live_hud_server: dict[str, Any],
+    tcp_banner_server: tuple[str, int],
 ) -> None:
     """Submitting invalid diagnostic input renders clean Error text with 0 uncaught JS errors."""
     base_url = live_hud_server["url"]
+    tcp_host, tcp_port = tcp_banner_server
     page_errors: list[str] = []
 
     with sync_playwright() as p:
@@ -354,6 +395,18 @@ def test_obsidian_hud_error_handling_no_uncaught_page_errors(
         page.on("pageerror", lambda err: page_errors.append(str(err)))
 
         page.goto(f"{base_url}/", wait_until="networkidle")
+
+        # First run a valid scan so #export-bar becomes visible
+        page.locator('button.tab-btn[data-mode="ports"]').click()
+        page.fill("#ports-host", tcp_host)
+        page.fill("#ports-spec", str(tcp_port))
+        page.locator('#form-ports button[type="submit"]').click()
+        page.wait_for_function(
+            "() => document.getElementById('kpi-mode').textContent === 'PORTS'"
+        )
+        assert page.locator("#export-bar").is_visible()
+
+        # 400 Bad Request: invalid URL scheme hides stale export bar and shows Error
         page.locator('button.tab-btn[data-mode="full"]').click()
         page.fill("#full-host", "127.0.0.1")
         page.fill("#full-http-url", "ftp://invalid.local")
@@ -365,6 +418,18 @@ def test_obsidian_hud_error_handling_no_uncaught_page_errors(
         err_text = page.locator("#diagnostic-output").text_content() or ""
         assert "Unsupported URL scheme" in err_text
         assert "[object Object]" not in err_text
+        assert page.locator("#kpi-score").text_content() == "ERROR"
+        assert not page.locator("#export-bar").is_visible()
+
+        # 422 Validation Error: whitespace host trims to "" -> FastAPI detail list formatted cleanly
+        page.fill("#full-http-url", "")
+        page.fill("#full-host", "   ")
+        page.locator('#form-full button[type="submit"]').click()
+        page.wait_for_function(
+            "() => (document.getElementById('diagnostic-output').textContent || '').includes('at least 1 character')"
+        )
+        err_422 = page.locator("#diagnostic-output").text_content() or ""
+        assert "[object Object]" not in err_422
         _assert_no_horizontal_overflow(page)
 
         browser.close()

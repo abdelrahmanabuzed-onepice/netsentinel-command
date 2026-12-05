@@ -301,7 +301,7 @@ def create_app(
             scan_type="full",
             target=ports_res["target"],
             payload=composite,
-            status="completed",
+            status="completed" if not ports_res.get("error") else "error",
             score=composite_score,
         )
         return {"scan_id": scan_id, "score": composite_score, "result": composite}

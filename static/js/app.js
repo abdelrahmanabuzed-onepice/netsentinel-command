@@ -57,8 +57,21 @@
       exportBar.classList.remove("hidden");
       exportHtmlLink.href = `/api/scans/${data.scan_id}/export?format=html`;
       exportJsonLink.href = `/api/scans/${data.scan_id}/export?format=json`;
+    } else {
+      exportBar.classList.add("hidden");
     }
     outputEl.textContent = JSON.stringify(data.result || data, null, 2);
+  }
+
+  function showErrorView(mode, target, err) {
+    kpiTarget.textContent = target || "-";
+    kpiMode.textContent = mode.toUpperCase();
+    kpiScore.textContent = "ERROR";
+    kpiScanId.textContent = "-";
+    exportBar.classList.add("hidden");
+    exportHtmlLink.href = "#";
+    exportJsonLink.href = "#";
+    outputEl.textContent = `Error: ${err.message}`;
   }
 
   async function loadHistory() {
@@ -142,10 +155,11 @@
         ports: portsSpec,
         timeout,
       });
-      updateResultView("ports", host, data);
+      const safeTarget = (data.result && data.result.target) || host;
+      updateResultView("ports", safeTarget, data);
       await loadHistory();
     } catch (err) {
-      outputEl.textContent = `Error: ${err.message}`;
+      showErrorView("ports", "-", err);
     }
   });
 
@@ -156,10 +170,11 @@
     const count = parseInt(document.getElementById("lat-count").value || "5", 10);
     try {
       const data = await postJson("/api/scan/latency", { host, port, count });
-      updateResultView("latency", `${host}:${port}`, data);
+      const safeHost = (data.result && data.result.target) || host;
+      updateResultView("latency", `${safeHost}:${port}`, data);
       await loadHistory();
     } catch (err) {
-      outputEl.textContent = `Error: ${err.message}`;
+      showErrorView("latency", "-", err);
     }
   });
 
@@ -168,10 +183,11 @@
     const domain = document.getElementById("dns-domain").value.trim();
     try {
       const data = await postJson("/api/audit/dns", { domain });
-      updateResultView("dns", domain, data);
+      const safeDomain = (data.result && data.result.domain) || domain;
+      updateResultView("dns", safeDomain, data);
       await loadHistory();
     } catch (err) {
-      outputEl.textContent = `Error: ${err.message}`;
+      showErrorView("dns", "-", err);
     }
   });
 
@@ -181,10 +197,11 @@
     const port = parseInt(document.getElementById("tls-port").value || "443", 10);
     try {
       const data = await postJson("/api/audit/tls", { host, port });
-      updateResultView("tls", `${host}:${port}`, data);
+      const safeHost = (data.result && data.result.target) || host;
+      updateResultView("tls", `${safeHost}:${port}`, data);
       await loadHistory();
     } catch (err) {
-      outputEl.textContent = `Error: ${err.message}`;
+      showErrorView("tls", "-", err);
     }
   });
 
@@ -193,10 +210,11 @@
     const url = document.getElementById("http-url").value.trim();
     try {
       const data = await postJson("/api/audit/http", { url });
-      updateResultView("http", url, data);
+      const safeUrl = (data.result && data.result.target_url) || url;
+      updateResultView("http", safeUrl, data);
       await loadHistory();
     } catch (err) {
-      outputEl.textContent = `Error: ${err.message}`;
+      showErrorView("http", "-", err);
     }
   });
 
@@ -230,10 +248,11 @@
 
     try {
       const data = await postJson("/api/scan/full", payload);
-      updateResultView("full", host, data);
+      const safeTarget = (data.result && data.result.target) || host;
+      updateResultView("full", safeTarget, data);
       await loadHistory();
     } catch (err) {
-      outputEl.textContent = `Error: ${err.message}`;
+      showErrorView("full", "-", err);
     }
   });
 
