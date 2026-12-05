@@ -80,9 +80,14 @@ body {
 
 .layout-grid {
   display: grid;
-  grid-template-columns: 360px 1fr;
+  grid-template-columns: 360px minmax(0, 1fr);
   gap: 1.25rem;
   align-items: start;
+}
+
+.layout-grid > aside,
+.layout-grid > main {
+  min-width: 0;
 }
 
 @media (max-width: 960px) {
@@ -237,6 +242,8 @@ body {
   font-weight: 700;
   color: var(--accent-gold);
   margin-top: 0.2rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .mono {
@@ -255,6 +262,11 @@ body {
   word-break: break-word;
 }
 
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
 .history-table {
   width: 100%;
   border-collapse: collapse;
@@ -266,6 +278,7 @@ body {
   text-align: left;
   padding: 0.55rem 0.65rem;
   border-bottom: 1px solid var(--border-muted);
+  overflow-wrap: anywhere;
 }
 
 .history-table th {

@@ -24,6 +24,7 @@
   - Exports standalone dark Obsidian & Gold HTML reports (rendered from external `templates/`) and sanitized JSON reports.
 - **Decoupled FastAPI Web HUD (`netsentinel.web`)**
   - Binds strictly to `127.0.0.1:8470` by default, serving `templates/index.html` and `static/` assets with zero embedded HTML/CSS/JS inside Python code.
+  - Exposes all diagnostic tabs in the Obsidian HUD: **Ports**, **Latency**, **DNS/SPF**, **TLS**, **HTTP**, and one-click **Full Sweep** (`POST /api/scan/full`) with unified HTML/JSON report export.
 
 ## Quickstart
 
@@ -62,6 +63,7 @@ All tests under `tests/` run **100% offline** using `127.0.0.1` loopback TCP/HTT
 - `tests/test_storage.py`: SQLite `WAL` mode & `busy_timeout=5000` verification, CRUD, parameterized SQL injection resistance, IP redaction on persistence.
 - `tests/test_reporter.py`: Sanitized JSON export, standalone dark Obsidian & Gold (`#0f172a`, `#d4af37`) HTML export, XSS escaping.
 - `tests/test_web.py`: FastAPI `TestClient` coverage for HUD `/`, `/api/health`, scan/audit endpoints, SQLite persistence, and HTML/JSON export routes.
+- `tests/test_ui_playwright.py`: Real headless Playwright Chromium E2E tests against an ephemeral `127.0.0.1` `uvicorn` HUD server and local TCP/HTTP fixtures (automatically skipped via `pytest.importorskip` when Playwright is absent).
 - `tests/test_cli.py`: CLI subcommands (`ports`, `latency`, `sweep`, `history`) against loopback fixtures.
 
 ```bash

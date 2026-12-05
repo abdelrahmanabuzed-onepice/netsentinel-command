@@ -112,6 +112,10 @@ def create_app(
         content = index_path.read_text(encoding="utf-8")
         return HTMLResponse(content=content, status_code=200)
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> Response:
+        return Response(status_code=204)
+
     @app.get("/api/health")
     def api_health() -> dict[str, Any]:
         return {
@@ -348,7 +352,8 @@ def create_app(
             content=html_doc,
             media_type="text/html; charset=utf-8",
             headers={
-                "Content-Disposition": f'inline; filename="netsentinel-scan-{scan_id}.html"'
+                "Content-Disposition": f'inline; filename="netsentinel-scan-{scan_id}.html"',
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;",
             },
         )
 

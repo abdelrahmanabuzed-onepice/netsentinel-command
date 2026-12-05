@@ -77,6 +77,8 @@
       font-weight: 700;
       color: #d4af37;
       margin-top: 0.25rem;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .panel {
       background: #1e293b;
@@ -94,6 +96,10 @@
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
     table {
       width: 100%;
       border-collapse: collapse;
@@ -104,6 +110,7 @@
       padding: 0.6rem 0.75rem;
       border-bottom: 1px solid rgba(148, 163, 184, 0.14);
       vertical-align: top;
+      overflow-wrap: anywhere;
     }
     th {
       color: #d4af37;
@@ -111,7 +118,7 @@
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
-    .mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.85rem; }
+    .mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.85rem; overflow-wrap: anywhere; }
     .gold { color: #d4af37; font-weight: 600; }
     .muted { color: var(--text-muted); }
     .badge {
@@ -177,20 +184,22 @@
 
     <section class="panel">
       <h2>TCP Port &amp; Banner Telemetry</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Port</th>
-            <th>State</th>
-            <th>Service</th>
-            <th>Connect RTT</th>
-            <th>Banner</th>
-          </tr>
-        </thead>
-        <tbody>
-          $PORT_ROWS
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Port</th>
+              <th>State</th>
+              <th>Service</th>
+              <th>Connect RTT</th>
+              <th>Banner</th>
+            </tr>
+          </thead>
+          <tbody>
+            $PORT_ROWS
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section class="panel">
@@ -215,20 +224,22 @@
 
     <section class="panel">
       <h2>HTTP Security Headers Audit ($HTTP_GRADE — $HTTP_SCORE / 100)</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Header</th>
-            <th>Status</th>
-            <th>Score</th>
-            <th>Observed Value</th>
-            <th>Diagnostic Note</th>
-          </tr>
-        </thead>
-        <tbody>
-          $HEADER_ROWS
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Header</th>
+              <th>Status</th>
+              <th>Score</th>
+              <th>Observed Value</th>
+              <th>Diagnostic Note</th>
+            </tr>
+          </thead>
+          <tbody>
+            $HEADER_ROWS
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section class="panel">

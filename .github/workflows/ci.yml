@@ -26,6 +26,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Install Playwright Chromium for E2E UI tests
+        if: matrix.python-version != '3.9'
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
       - name: Byte-compile check
         run: python -m compileall netsentinel tests
 

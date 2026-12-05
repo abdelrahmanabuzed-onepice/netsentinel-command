@@ -17,9 +17,14 @@ def test_web_hud_static_and_health(tmp_path: Path) -> None:
     root = client.get("/")
     assert root.status_code == 200
     assert "NetSentinel Command" in root.text
+    assert 'data-mode="full"' in root.text
+    assert 'id="form-full"' in root.text
     assert root.headers["x-content-type-options"] == "nosniff"
     assert root.headers["x-frame-options"] == "DENY"
     assert "content-security-policy" in root.headers
+
+    fav = client.get("/favicon.ico")
+    assert fav.status_code == 204
 
     css = client.get("/static/css/obsidian.css")
     assert css.status_code == 200
@@ -28,6 +33,7 @@ def test_web_hud_static_and_health(tmp_path: Path) -> None:
 
     js = client.get("/static/js/app.js")
     assert js.status_code == 200
+    assert "/api/scan/full" in js.text
 
     health = client.get("/api/health")
     assert health.status_code == 200
@@ -91,6 +97,7 @@ def test_web_api_scan_persist_and_export(
     r_html = client.get(f"/api/scans/{scan_id}/export?format=html")
     assert r_html.status_code == 200
     assert "text/html" in r_html.headers["content-type"]
+    assert "style-src 'unsafe-inline'" in r_html.headers["content-security-policy"]
     assert "#0f172a" in r_html.text
     assert str(port) in r_html.text
 

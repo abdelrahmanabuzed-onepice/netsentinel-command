@@ -38,7 +38,10 @@
       data = { detail: rawText || `HTTP ${res.status}` };
     }
     if (!res.ok) {
-      throw new Error(data.detail || `Diagnostic request failed (${res.status})`);
+      const detail = Array.isArray(data.detail)
+        ? data.detail.map((d) => d.msg || JSON.stringify(d)).join("; ")
+        : data.detail;
+      throw new Error(detail || `Diagnostic request failed (${res.status})`);
     }
     return data;
   }
@@ -191,6 +194,43 @@
     try {
       const data = await postJson("/api/audit/http", { url });
       updateResultView("http", url, data);
+      await loadHistory();
+    } catch (err) {
+      outputEl.textContent = `Error: ${err.message}`;
+    }
+  });
+
+  document.getElementById("form-full").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const host = document.getElementById("full-host").value.trim();
+    const ports = document.getElementById("full-ports").value.trim();
+    const latencyPortRaw = document.getElementById("full-latency-port").value.trim();
+    const latencyPort = latencyPortRaw ? parseInt(latencyPortRaw, 10) : 80;
+    const domain = document.getElementById("full-domain").value.trim();
+    const tlsPortRaw = document.getElementById("full-tls-port").value.trim();
+    const httpUrl = document.getElementById("full-http-url").value.trim();
+    const timeoutRaw = document.getElementById("full-timeout").value.trim();
+    const timeout = timeoutRaw ? parseFloat(timeoutRaw) : 2.0;
+
+    const payload = {
+      host,
+      ports,
+      latency_port: latencyPort,
+      timeout,
+    };
+    if (domain) {
+      payload.domain = domain;
+    }
+    if (tlsPortRaw) {
+      payload.tls_port = parseInt(tlsPortRaw, 10);
+    }
+    if (httpUrl) {
+      payload.http_url = httpUrl;
+    }
+
+    try {
+      const data = await postJson("/api/scan/full", payload);
+      updateResultView("full", host, data);
       await loadHistory();
     } catch (err) {
       outputEl.textContent = `Error: ${err.message}`;
