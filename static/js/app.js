@@ -30,9 +30,15 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const rawText = await res.text();
+    let data = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch (_) {
+      data = { detail: rawText || `HTTP ${res.status}` };
+    }
     if (!res.ok) {
-      throw new Error(data.detail || "Diagnostic request failed");
+      throw new Error(data.detail || `Diagnostic request failed (${res.status})`);
     }
     return data;
   }
@@ -65,20 +71,60 @@
       }
       for (const item of scans) {
         const tr = document.createElement("tr");
-        tr.innerHTML = `
-          <td class="mono">#${item.id}</td>
-          <td class="mono">${item.scan_type}</td>
-          <td class="mono">${item.target}</td>
-          <td class="mono">${item.score !== null && item.score !== undefined ? item.score : "-"}</td>
-          <td class="actions-row">
-            <a class="btn-secondary" href="/api/scans/${item.id}/export?format=html" target="_blank">HTML</a>
-            <a class="btn-secondary" href="/api/scans/${item.id}/export?format=json" target="_blank">JSON</a>
-          </td>
-        `;
+        const scanId = Number(item.id);
+
+        const tdId = document.createElement("td");
+        tdId.className = "mono";
+        tdId.textContent = `#${scanId}`;
+
+        const tdType = document.createElement("td");
+        tdType.className = "mono";
+        tdType.textContent = String(item.scan_type || "");
+
+        const tdTarget = document.createElement("td");
+        tdTarget.className = "mono";
+        tdTarget.textContent = String(item.target || "");
+
+        const tdScore = document.createElement("td");
+        tdScore.className = "mono";
+        tdScore.textContent =
+          item.score !== null && item.score !== undefined ? String(item.score) : "-";
+
+        const tdActions = document.createElement("td");
+        tdActions.className = "actions-row";
+
+        const htmlLink = document.createElement("a");
+        htmlLink.className = "btn-secondary";
+        htmlLink.href = `/api/scans/${encodeURIComponent(scanId)}/export?format=html`;
+        htmlLink.target = "_blank";
+        htmlLink.rel = "noopener noreferrer";
+        htmlLink.textContent = "HTML";
+
+        const jsonLink = document.createElement("a");
+        jsonLink.className = "btn-secondary";
+        jsonLink.href = `/api/scans/${encodeURIComponent(scanId)}/export?format=json`;
+        jsonLink.target = "_blank";
+        jsonLink.rel = "noopener noreferrer";
+        jsonLink.textContent = "JSON";
+
+        tdActions.appendChild(htmlLink);
+        tdActions.appendChild(jsonLink);
+
+        tr.appendChild(tdId);
+        tr.appendChild(tdType);
+        tr.appendChild(tdTarget);
+        tr.appendChild(tdScore);
+        tr.appendChild(tdActions);
         historyBody.appendChild(tr);
       }
     } catch (err) {
-      historyBody.innerHTML = `<tr><td colspan="5">Failed to load history: ${err.message}</td></tr>`;
+      historyBody.innerHTML = "";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.textContent = `Failed to load history: ${err.message}`;
+      tr.appendChild(td);
+      historyBody.appendChild(tr);
     }
   }
 

@@ -20,15 +20,20 @@ _IPV4_RE = re.compile(
     r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])"
 )
 
-# Match contiguous IPv6 candidate tokens (must contain at least two colons)
+# Match IPv6 candidates cleanly without swallowing preceding identifiers like 'ip6:' or 'host:'
 _IPV6_RE = re.compile(
-    r"(?<![A-Fa-f0-9:])"
-    r"([A-Fa-f0-9:]*:[A-Fa-f0-9:]*:[A-Fa-f0-9:.]*(?:%[A-Za-z0-9._-]+)?)"
-    r"(?![A-Fa-f0-9:])"
+    r"(?<![A-Za-z0-9.])"
+    r"(?:"
+    r"::(?:[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4})*(?::\d{1,3}(?:\.\d{1,3}){3})?|\d{1,3}(?:\.\d{1,3}){3})?"
+    r"|"
+    r"[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{0,4}){1,7}:(?:[A-Fa-f0-9]{1,4}|\d{1,3}(?:\.\d{1,3}){3}|)"
+    r")"
+    r"(?:%[A-Za-z0-9._-]+)?"
+    r"(?![A-Za-z0-9.])"
 )
 
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)@"
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s]+)@"
 )
 
 

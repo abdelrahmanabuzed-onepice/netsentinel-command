@@ -94,3 +94,9 @@ def test_check_port_available_detects_bound_socket() -> None:
         assert check_port_available("127.0.0.1", bound_port) is False
     finally:
         sock.close()
+
+
+def test_cli_invalid_input_returns_exit_code_2(capsys) -> None:
+    rc = main(["ports", "127.0.0.1", "--ports", "99999", "--no-save"])
+    assert rc == 2
+    assert "Error:" in capsys.readouterr().err

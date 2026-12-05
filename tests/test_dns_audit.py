@@ -53,6 +53,10 @@ def test_parse_dmarc_policies() -> None:
     assert invalid["valid"] is False
     assert invalid["status"] == "invalid"
 
+    with_ip = parse_dmarc_record("v=DMARC1; p=reject; rua=mailto:sec@198.51.100.77")
+    assert "198.51.100.77" not in with_ip["raw_record"]
+    assert REDACTED_IP_TOKEN in with_ip["rua"][0]
+
 
 class _FakeResolver:
     def __init__(self, zone: dict[tuple[str, str], list[str]]) -> None:

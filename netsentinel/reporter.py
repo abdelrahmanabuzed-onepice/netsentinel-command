@@ -171,7 +171,11 @@ def export_html_report(
         )
 
     pretty_json = json.dumps(sanitized, indent=2, ensure_ascii=False)
-    safe_script_json = pretty_json.replace("</", "<\\/")
+    safe_script_json = (
+        pretty_json.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
     http_grade = http_sec.get("grade") or "N/A"
     summary_status = "HEALTHY"
@@ -201,8 +205,8 @@ def export_html_report(
         LAT_JITTER=_esc(lat_jitter, "-"),
         MAIL_SCORE=_esc(dns_sec.get("mail_security_score", "-")),
         SPF_STATUS=_esc(spf_sec.get("status", "N/A")),
-        SPF_ALL=_esc(spf_sec.get("all_mechanism", "none")),
-        DMARC_POLICY=_esc(dmarc_sec.get("policy", "N/A")),
+        SPF_ALL=_esc(spf_sec.get("all_mechanism") or "none"),
+        DMARC_POLICY=_esc(dmarc_sec.get("policy") or "N/A"),
         DNS_FINDINGS="\n".join(dns_findings_items),
         TLS_CONNECTED=_esc(tls_sec.get("connected", False)),
         TLS_VERIFIED=_esc(tls_sec.get("verified", False)),

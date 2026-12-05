@@ -124,17 +124,17 @@ def create_app(
     def api_scan_ports(req: PortScanRequest) -> dict[str, Any]:
         try:
             port_list = parse_port_spec(req.ports)
+            result = scan_ports(
+                req.host,
+                port_list,
+                timeout=req.timeout,
+                max_workers=req.max_workers,
+                grab_banner=req.grab_banner,
+                allow_loopback=allow_loopback,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        result = scan_ports(
-            req.host,
-            port_list,
-            timeout=req.timeout,
-            max_workers=req.max_workers,
-            grab_banner=req.grab_banner,
-            allow_loopback=allow_loopback,
-        )
         scan_id = repo.save_scan(
             scan_type="ports",
             target=result["target"],
@@ -146,13 +146,17 @@ def create_app(
 
     @app.post("/api/scan/latency")
     def api_scan_latency(req: LatencyProbeRequest) -> dict[str, Any]:
-        result = probe_tcp_latency(
-            req.host,
-            port=req.port,
-            count=req.count,
-            timeout=req.timeout,
-            allow_loopback=allow_loopback,
-        )
+        try:
+            result = probe_tcp_latency(
+                req.host,
+                port=req.port,
+                count=req.count,
+                timeout=req.timeout,
+                allow_loopback=allow_loopback,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         scan_id = repo.save_scan(
             scan_type="latency",
             target=f"{result['target']}:{req.port}",
@@ -188,13 +192,17 @@ def create_app(
 
     @app.post("/api/audit/tls")
     def api_audit_tls(req: TlsAuditRequest) -> dict[str, Any]:
-        result = inspect_tls(
-            req.host,
-            port=req.port,
-            timeout=req.timeout,
-            verify=req.verify,
-            allow_loopback=allow_loopback,
-        )
+        try:
+            result = inspect_tls(
+                req.host,
+                port=req.port,
+                timeout=req.timeout,
+                verify=req.verify,
+                allow_loopback=allow_loopback,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         score = 100.0 if (result["connected"] and result["verified"]) else (50.0 if result["connected"] else 0.0)
         scan_id = repo.save_scan(
             scan_type="tls",
@@ -230,53 +238,59 @@ def create_app(
     def api_scan_full(req: FullSweepRequest) -> dict[str, Any]:
         try:
             port_list = parse_port_spec(req.ports)
+            ports_res = scan_ports(
+                req.host,
+                port_list,
+                timeout=req.timeout,
+                allow_loopback=allow_loopback,
+            )
+            lat_res = probe_tcp_latency(
+                req.host,
+                port=req.latency_port,
+                count=3,
+                timeout=req.timeout,
+                allow_loopback=allow_loopback,
+            )
+            composite: dict[str, Any] = {
+                "scan_type": "full",
+                "target": ports_res["target"],
+                "ports": ports_res,
+                "latency": lat_res,
+            }
+            if req.domain and req.domain.strip():
+                composite["dns"] = lookup_dns_records(
+                    req.domain,
+                    timeout=req.timeout,
+                    allow_loopback=allow_loopback,
+                )
+            if req.tls_port:
+                composite["tls"] = inspect_tls(
+                    req.host,
+                    port=req.tls_port,
+                    timeout=req.timeout,
+                    allow_loopback=allow_loopback,
+                )
+            if req.http_url and req.http_url.strip():
+                composite["http"] = audit_http_headers(
+                    req.http_url,
+                    timeout=req.timeout,
+                    allow_loopback=allow_loopback,
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        ports_res = scan_ports(
-            req.host,
-            port_list,
-            timeout=req.timeout,
-            allow_loopback=allow_loopback,
-        )
-        lat_res = probe_tcp_latency(
-            req.host,
-            port=req.latency_port,
-            count=3,
-            timeout=req.timeout,
-            allow_loopback=allow_loopback,
-        )
-        composite: dict[str, Any] = {
-            "scan_type": "full",
-            "target": ports_res["target"],
-            "ports": ports_res,
-            "latency": lat_res,
-        }
-        if req.domain:
-            composite["dns"] = lookup_dns_records(
-                req.domain,
-                timeout=req.timeout,
-                allow_loopback=allow_loopback,
-            )
-        if req.tls_port:
-            composite["tls"] = inspect_tls(
-                req.host,
-                port=req.tls_port,
-                timeout=req.timeout,
-                allow_loopback=allow_loopback,
-            )
-        if req.http_url:
-            composite["http"] = audit_http_headers(
-                req.http_url,
-                timeout=req.timeout,
-                allow_loopback=allow_loopback,
-            )
 
         score_parts = []
         if "dns" in composite:
             score_parts.append(float(composite["dns"]["mail_security_score"]))
         if "http" in composite:
             score_parts.append(float(composite["http"]["score"]))
+        if "tls" in composite:
+            tls_item = composite["tls"]
+            score_parts.append(
+                100.0
+                if (tls_item["connected"] and tls_item["verified"])
+                else (50.0 if tls_item["connected"] else 0.0)
+            )
         composite_score = round(sum(score_parts) / len(score_parts), 1) if score_parts else None
 
         scan_id = repo.save_scan(

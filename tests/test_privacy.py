@@ -62,6 +62,24 @@ def test_redact_text_preserves_versions_and_masks_ips_and_creds() -> None:
     assert "8.8.8.8" not in masked_loopback
 
 
+def test_redact_text_ipv6_after_colons_and_spf_and_at_passwords() -> None:
+    text = (
+        "host:2001:4860:4860::8888 "
+        "v=spf1 ip6:2001:db8::/32 -all "
+        "link=fe80::1%eth0 "
+        "url=https://alice:p@ssword@198.51.100.12/api "
+        "time=12:34:56"
+    )
+    redacted = redact_text(text)
+    assert redacted == (
+        f"host:{REDACTED_IP_TOKEN} "
+        f"v=spf1 ip6:{REDACTED_IP_TOKEN}/32 -all "
+        f"link={REDACTED_IP_TOKEN} "
+        f"url=https://[REDACTED]@{REDACTED_IP_TOKEN}/api "
+        "time=12:34:56"
+    )
+
+
 def test_sanitize_data_recursive() -> None:
     payload = {
         "target": "127.0.0.1",

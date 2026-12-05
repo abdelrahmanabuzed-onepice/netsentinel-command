@@ -82,3 +82,7 @@ def test_export_json_and_obsidian_html_report_redacts_ips_and_escapes_xss() -> N
     assert "203.0.113.99" not in html_str
     assert "<script>alert(1)</script>" not in html_str
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_str
+
+    comment_injection = export_html_report({"target": "<!--</script><script>alert(2)</script>"})
+    assert "<!--" not in comment_injection
+    assert "</script><script>" not in comment_injection

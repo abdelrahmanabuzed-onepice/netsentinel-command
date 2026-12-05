@@ -173,7 +173,66 @@ def test_inspect_tls_live_loopback_if_cryptography_available(tmp_path) -> None:
         assert res["common_name"] == "localhost"
         assert res["days_remaining"] >= 58
         assert "DNS:localhost" in res["sans"]
+
+        # Self-signed fallback (verify=True without cafile -> fallback_unverified)
+        # must still extract full cert metadata from DER bytes
+        unverified = inspect_tls(
+            "127.0.0.1",
+            port=port,
+            server_name="localhost",
+            verify=True,
+            fallback_unverified=True,
+            allow_loopback=True,
+        )
+        assert unverified["connected"] is True
+        assert unverified["verified"] is False
+        assert unverified["verification_error"] is not None
+        assert unverified["common_name"] == "localhost"
+        assert unverified["days_remaining"] >= 58
+        assert "DNS:localhost" in unverified["sans"]
+        assert "IP Address:127.0.0.1" in unverified["sans"]
     finally:
         stop.set()
         srv.close()
         t.join(timeout=2.0)
+
+
+def test_decode_der_cert_stdlib_fallback(monkeypatch) -> None:
+    import builtins
+    from netsentinel.tls_inspector import _decode_der_cert
+
+    if importlib.util.find_spec("cryptography") is None:
+        return
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "stdlib-fallback.test")])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .sign(key, hashes.SHA256())
+    )
+    der = cert.public_bytes(serialization.Encoding.DER)
+
+    real_import = builtins.__import__
+
+    def _no_cryptography(name, *args, **kwargs):
+        if name == "cryptography":
+            raise ImportError("simulated missing cryptography")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_cryptography)
+    decoded = _decode_der_cert(der)
+    parsed = parse_peer_cert(decoded)
+    assert parsed["common_name"] == "stdlib-fallback.test"
+    assert parsed["days_remaining"] >= 28

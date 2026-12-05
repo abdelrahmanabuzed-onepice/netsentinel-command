@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
+import ipaddress
 import socket
 import threading
 import time
@@ -109,6 +110,31 @@ def _clean_banner(raw: bytes, allow_loopback: bool) -> str:
     return redact_text(joined, allow_loopback=allow_loopback)
 
 
+def resolve_host_ip(host: str) -> str:
+    """Resolve hostname or IPv4/IPv6 literal to an IP string."""
+    cleaned = host.strip()
+    unbracketed = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    try:
+        addr = ipaddress.ip_address(unbracketed.split("%", 1)[0])
+        return unbracketed if "%" in unbracketed else str(addr)
+    except ValueError:
+        pass
+
+    infos = socket.getaddrinfo(unbracketed, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and sockaddr[0]:
+            return str(sockaddr[0])
+    raise OSError(f"Unable to resolve host: {host}")
+
+
+def _format_http_host_header(host: str) -> str:
+    cleaned = host.strip()
+    if ":" in cleaned and not (cleaned.startswith("[") and cleaned.endswith("]")):
+        return f"[{cleaned}]"
+    return cleaned
+
+
 def _grab_banner(
     sock: socket.socket,
     host: str,
@@ -130,7 +156,8 @@ def _grab_banner(
     # Fallback non-destructive HTTP HEAD probe for silent request/response services
     try:
         sock.settimeout(max(0.1, min(timeout, 0.6)))
-        probe = f"HEAD / HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii", errors="ignore")
+        host_hdr = _format_http_host_header(host)
+        probe = f"HEAD / HTTP/1.0\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n".encode("ascii", errors="ignore")
         sock.sendall(probe)
         data = sock.recv(banner_bytes)
         return _clean_banner(data, allow_loopback=allow_loopback)
@@ -146,6 +173,7 @@ def scan_port(
     grab_banner: bool = True,
     banner_bytes: int = DEFAULT_BANNER_BYTES,
     allow_loopback: bool = False,
+    http_host: Optional[str] = None,
 ) -> PortResult:
     """Probe a single TCP port with explicit timeout and optional banner grab."""
     if not (1 <= port <= 65535):
@@ -153,17 +181,26 @@ def scan_port(
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
 
+    clean_host = host.strip()
+    if not clean_host:
+        raise ValueError("Target host cannot be empty.")
+    connect_host = (
+        clean_host[1:-1]
+        if clean_host.startswith("[") and clean_host.endswith("]")
+        else clean_host
+    )
+
     service = _guess_service(port)
     start = time.perf_counter()
     sock: Optional[socket.socket] = None
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        sock = socket.create_connection((connect_host, port), timeout=timeout)
         elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
         banner = ""
         if grab_banner:
             banner = _grab_banner(
                 sock,
-                host=host,
+                host=http_host or connect_host,
                 timeout=timeout,
                 banner_bytes=banner_bytes,
                 allow_loopback=allow_loopback,
@@ -238,7 +275,7 @@ def scan_ports(
     resolved_ip = ""
     resolve_error: Optional[str] = None
     try:
-        resolved_ip = socket.gethostbyname(clean_host)
+        resolved_ip = resolve_host_ip(clean_host)
     except OSError as exc:
         resolve_error = redact_text(str(exc), allow_loopback=allow_loopback)
 
@@ -260,11 +297,14 @@ def scan_ports(
                     timeout=timeout,
                     grab_banner=grab_banner,
                     allow_loopback=allow_loopback,
+                    http_host=clean_host,
                 )
                 futures[fut] = port
 
             for fut in as_completed(futures):
                 if stop_event is not None and stop_event.is_set():
+                    for pending in futures:
+                        pending.cancel()
                     break
                 results.append(fut.result())
 

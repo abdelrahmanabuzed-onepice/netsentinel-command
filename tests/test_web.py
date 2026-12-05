@@ -101,3 +101,48 @@ def test_web_api_scan_persist_and_export(
     r_del = client.delete(f"/api/scans/{scan_id}")
     assert r_del.status_code == 200
     assert client.get(f"/api/scans/{scan_id}").status_code == 404
+
+
+def test_web_api_full_sweep_and_input_validation(
+    tmp_path: Path,
+    tcp_banner_server,
+    http_test_server,
+) -> None:
+    app = create_app(db_path=tmp_path / "full.sqlite3", allow_loopback=True)
+    client = TestClient(app)
+    host, port = tcp_banner_server
+
+    r_full = client.post(
+        "/api/scan/full",
+        json={
+            "host": host,
+            "ports": str(port),
+            "latency_port": port,
+            "http_url": http_test_server["url"],
+            "timeout": 1.5,
+        },
+    )
+    assert r_full.status_code == 200
+    full_body = r_full.json()
+    assert full_body["score"] == 100.0
+    assert full_body["result"]["ports"]["open_count"] == 1
+    assert full_body["result"]["http"]["grade"] == "A+"
+
+    # Whitespace-only or malformed inputs must return 400 (never 500)
+    assert client.post("/api/scan/ports", json={"host": "   "}).status_code == 400
+    assert client.post("/api/scan/latency", json={"host": "   "}).status_code == 400
+    assert client.post("/api/audit/dns", json={"domain": "   "}).status_code == 400
+    assert client.post("/api/audit/tls", json={"host": "   "}).status_code == 400
+    assert client.post("/api/audit/http", json={"url": "ftp://invalid"}).status_code == 400
+    assert (
+        client.post(
+            "/api/scan/full",
+            json={"host": "127.0.0.1", "http_url": "ftp://bad"},
+        ).status_code
+        == 400
+    )
+
+    # XSS protection in static/js/app.js (no innerHTML template interpolation for targets)
+    js_text = client.get("/static/js/app.js").text
+    assert "tr.innerHTML" not in js_text
+    assert "tdTarget.textContent" in js_text

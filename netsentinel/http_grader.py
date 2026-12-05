@@ -335,7 +335,7 @@ def audit_http_headers(
                 "error": None,
                 **graded,
             }
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         return {
             "target_url": redact_text(normalized_url, allow_loopback=allow_loopback),
             "final_url": "",

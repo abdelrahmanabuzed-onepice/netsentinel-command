@@ -83,3 +83,46 @@ def test_scan_ports_honors_stop_event(tcp_banner_server) -> None:
     stop.set()
     summary = scan_ports(host, [open_port], stop_event=stop, allow_loopback=True)
     assert summary["total_scanned"] == 0
+
+
+def test_scan_ports_ipv6_loopback() -> None:
+    import socket as _socket
+
+    srv = _socket.socket(_socket.AF_INET6, _socket.SOCK_STREAM)
+    try:
+        try:
+            srv.bind(("::1", 0))
+        except OSError:
+            pytest.skip("IPv6 loopback ::1 unavailable in this environment")
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def _serve() -> None:
+            srv.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except _socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    try:
+                        conn.sendall(b"220 IPv6-Ready\r\n")
+                    except OSError:
+                        pass
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            summary = scan_ports("::1", [port], timeout=1.5, allow_loopback=True)
+            assert summary["error"] is None
+            assert summary["resolved_ip"] == "::1"
+            assert summary["open_count"] == 1
+            assert "220 IPv6-Ready" in summary["open_ports"][0]["banner"]
+        finally:
+            stop.set()
+            t.join(timeout=2.0)
+    finally:
+        srv.close()

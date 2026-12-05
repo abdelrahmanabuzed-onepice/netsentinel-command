@@ -13,6 +13,7 @@ from netsentinel.config import (
     DEFAULT_LATENCY_TIMEOUT,
 )
 from netsentinel.privacy import redact_ip, redact_text
+from netsentinel.scanner import resolve_host_ip
 
 
 def compute_latency_stats(samples_ms: Sequence[float]) -> dict[str, Optional[float]]:
@@ -83,7 +84,7 @@ def probe_tcp_latency(
     resolved_ip = ""
     resolve_error: Optional[str] = None
     try:
-        resolved_ip = socket.gethostbyname(clean_host)
+        resolved_ip = resolve_host_ip(clean_host)
     except OSError as exc:
         resolve_error = redact_text(str(exc), allow_loopback=allow_loopback)
 

@@ -159,6 +159,14 @@ def _print_result(data: Any, as_json: bool) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        return _run_command(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run_command(args: argparse.Namespace) -> int:
 
     if args.command == "ports":
         ports_list = parse_port_spec(args.ports)

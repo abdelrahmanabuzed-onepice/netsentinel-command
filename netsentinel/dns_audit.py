@@ -153,7 +153,7 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
     }
 
 
-def parse_dmarc_record(record: str) -> dict[str, Any]:
+def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str, Any]:
     """Parse and audit a DMARC TXT record per RFC 7489."""
     cleaned = _normalize_txt(record)
     if not cleaned:
@@ -187,8 +187,8 @@ def parse_dmarc_record(record: str) -> dict[str, Any]:
                 "rua": [],
                 "ruf": [],
                 "tags": {},
-                "findings": [f"Malformed DMARC tag: {part!r}"],
-                "raw_record": cleaned,
+                "findings": [f"Malformed DMARC tag: {redact_text(repr(part), allow_loopback=allow_loopback)}"],
+                "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
             }
         key, val = part.split("=", 1)
         tags[key.strip().lower()] = val.strip()
@@ -204,9 +204,9 @@ def parse_dmarc_record(record: str) -> dict[str, Any]:
             "pct": 100,
             "rua": [],
             "ruf": [],
-            "tags": tags,
+            "tags": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in tags.items()},
             "findings": ["DMARC record missing valid 'v=DMARC1' version tag."],
-            "raw_record": cleaned,
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
         }
 
     policy = tags.get("p", "").lower()
@@ -221,9 +221,9 @@ def parse_dmarc_record(record: str) -> dict[str, Any]:
             "pct": 100,
             "rua": [],
             "ruf": [],
-            "tags": tags,
+            "tags": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in tags.items()},
             "findings": ["DMARC record missing valid enforcement policy 'p=' (none|quarantine|reject)."],
-            "raw_record": cleaned,
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
         }
 
     pct_raw = tags.get("pct", "100")
@@ -232,8 +232,8 @@ def parse_dmarc_record(record: str) -> dict[str, Any]:
     except ValueError:
         pct = 100
 
-    rua = [x.strip() for x in tags.get("rua", "").split(",") if x.strip()]
-    ruf = [x.strip() for x in tags.get("ruf", "").split(",") if x.strip()]
+    rua = [redact_text(x.strip(), allow_loopback=allow_loopback) for x in tags.get("rua", "").split(",") if x.strip()]
+    ruf = [redact_text(x.strip(), allow_loopback=allow_loopback) for x in tags.get("ruf", "").split(",") if x.strip()]
     sp = tags.get("sp", policy).lower()
 
     findings: list[str] = []
@@ -272,9 +272,9 @@ def parse_dmarc_record(record: str) -> dict[str, Any]:
         "pct": pct,
         "rua": rua,
         "ruf": ruf,
-        "tags": tags,
+        "tags": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in tags.items()},
         "findings": findings,
-        "raw_record": cleaned,
+        "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
     }
 
 
@@ -410,14 +410,16 @@ def lookup_dns_records(
 
     dmarc_candidates = [t for t in dmarc_txt_records if t.lower().startswith("v=dmarc1")]
     if dmarc_candidates:
-        dmarc_audit = parse_dmarc_record(dmarc_candidates[0])
+        dmarc_audit = parse_dmarc_record(
+            dmarc_candidates[0], allow_loopback=allow_loopback
+        )
         if len(dmarc_candidates) > 1:
             dmarc_audit["findings"].append(
                 f"Multiple DMARC records detected ({len(dmarc_candidates)}); only one is permitted."
             )
             dmarc_audit["score"] = max(0, dmarc_audit["score"] - 20)
     else:
-        dmarc_audit = parse_dmarc_record("")
+        dmarc_audit = parse_dmarc_record("", allow_loopback=allow_loopback)
 
     overall_score = round((spf_audit["score"] + dmarc_audit["score"]) / 2)
 

@@ -71,3 +71,43 @@ def test_probe_tcp_latency_validation() -> None:
         probe_tcp_latency("127.0.0.1", port=0)
     with pytest.raises(ValueError):
         probe_tcp_latency("127.0.0.1", port=80, count=0)
+
+
+def test_probe_tcp_latency_ipv6_loopback() -> None:
+    import socket as _socket
+    import threading
+
+    srv = _socket.socket(_socket.AF_INET6, _socket.SOCK_STREAM)
+    try:
+        try:
+            srv.bind(("::1", 0))
+        except OSError:
+            pytest.skip("IPv6 loopback ::1 unavailable in this environment")
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def _serve() -> None:
+            srv.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                    conn.close()
+                except _socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            report = probe_tcp_latency("::1", port=port, count=2, timeout=1.0, interval=0.0, allow_loopback=True)
+            assert report["error"] is None
+            assert report["resolved_ip"] == "::1"
+            assert report["received"] == 2
+            assert report["loss_pct"] == 0.0
+        finally:
+            stop.set()
+            t.join(timeout=2.0)
+    finally:
+        srv.close()

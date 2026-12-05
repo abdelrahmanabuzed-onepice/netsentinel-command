@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import os
 import socket
 import ssl
+import tempfile
 from typing import Any, Optional
 
 from netsentinel.config import DEFAULT_TLS_TIMEOUT
@@ -34,6 +36,83 @@ def parse_cert_datetime(date_str: str) -> Optional[datetime]:
         return dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+def _decode_der_cert(der_bytes: bytes) -> dict[str, Any]:
+    """Decode DER-encoded X.509 certificate when getpeercert() returns {} (CERT_NONE)."""
+    if not der_bytes:
+        return {}
+
+    try:
+        from cryptography import x509  # type: ignore[import-not-found]
+
+        cert_obj = x509.load_der_x509_certificate(der_bytes)
+        subject_rdns = tuple(
+            ((attr.oid._name or attr.oid.dotted_string, str(attr.value)),)
+            for attr in cert_obj.subject
+        )
+        issuer_rdns = tuple(
+            ((attr.oid._name or attr.oid.dotted_string, str(attr.value)),)
+            for attr in cert_obj.issuer
+        )
+
+        sans: list[tuple[str, str]] = []
+        try:
+            san_ext = cert_obj.extensions.get_extension_for_class(
+                x509.SubjectAlternativeName
+            )
+            for entry in san_ext.value:
+                if isinstance(entry, x509.DNSName):
+                    sans.append(("DNS", str(entry.value)))
+                elif isinstance(entry, x509.IPAddress):
+                    sans.append(("IP Address", str(entry.value)))
+                elif isinstance(entry, x509.RFC822Name):
+                    sans.append(("email", str(entry.value)))
+                elif isinstance(entry, x509.UniformResourceIdentifier):
+                    sans.append(("URI", str(entry.value)))
+        except x509.ExtensionNotFound:
+            pass
+
+        nb = getattr(cert_obj, "not_valid_before_utc", None)
+        if nb is None:
+            nb = cert_obj.not_valid_before.replace(tzinfo=timezone.utc)
+        na = getattr(cert_obj, "not_valid_after_utc", None)
+        if na is None:
+            na = cert_obj.not_valid_after.replace(tzinfo=timezone.utc)
+
+        return {
+            "subject": subject_rdns,
+            "issuer": issuer_rdns,
+            "subjectAltName": tuple(sans),
+            "notBefore": nb.astimezone(timezone.utc).strftime("%b %d %H:%M:%S %Y GMT"),
+            "notAfter": na.astimezone(timezone.utc).strftime("%b %d %H:%M:%S %Y GMT"),
+            "serialNumber": format(cert_obj.serial_number, "X"),
+        }
+    except ImportError:
+        pass
+    except Exception:
+        return {}
+
+    decoder = getattr(ssl._ssl, "_test_decode_cert", None)  # type: ignore[attr-defined]
+    if decoder is None:
+        return {}
+
+    tmp_path: Optional[str] = None
+    try:
+        pem = ssl.DER_cert_to_PEM_cert(der_bytes)
+        fd, tmp_path = tempfile.mkstemp(suffix=".pem", prefix="netsentinel_cert_")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(pem)
+        decoded = decoder(tmp_path)
+        return dict(decoded) if isinstance(decoded, dict) else {}
+    except Exception:
+        return {}
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def parse_peer_cert(
@@ -118,12 +197,17 @@ def inspect_tls(
     clean_host = host.strip()
     if not clean_host:
         raise ValueError("Target host cannot be empty.")
+    connect_host = (
+        clean_host[1:-1]
+        if clean_host.startswith("[") and clean_host.endswith("]")
+        else clean_host
+    )
     if not (1 <= port <= 65535):
         raise ValueError(f"Port must be between 1 and 65535, got {port}")
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
 
-    sni_host = (server_name or clean_host).strip()
+    sni_host = (server_name or connect_host).strip()
 
     def _connect(do_verify: bool) -> dict[str, Any]:
         ctx = ssl.create_default_context(cafile=cafile)
@@ -134,10 +218,12 @@ def inspect_tls(
         raw_sock: Optional[socket.socket] = None
         tls_sock: Optional[ssl.SSLSocket] = None
         try:
-            raw_sock = socket.create_connection((clean_host, port), timeout=timeout)
+            raw_sock = socket.create_connection((connect_host, port), timeout=timeout)
             tls_sock = ctx.wrap_socket(raw_sock, server_hostname=sni_host)
             peer_cert = tls_sock.getpeercert() or {}
             der_bytes = tls_sock.getpeercert(binary_form=True) or b""
+            if not peer_cert and der_bytes:
+                peer_cert = _decode_der_cert(der_bytes)
             fingerprint = (
                 hashlib.sha256(der_bytes).hexdigest().upper() if der_bytes else ""
             )
