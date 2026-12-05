@@ -1,0 +1,215 @@
+"""SSL/TLS certificate and handshake inspector."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import socket
+import ssl
+from typing import Any, Optional
+
+from netsentinel.config import DEFAULT_TLS_TIMEOUT
+from netsentinel.privacy import redact_ip, redact_text
+
+_CERT_DATE_FMT = "%b %d %H:%M:%S %Y %Z"
+
+
+def _flatten_rdn(rdn_seq: Any) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not rdn_seq:
+        return result
+    for rdn in rdn_seq:
+        for key, value in rdn:
+            result[str(key)] = str(value)
+    return result
+
+
+def parse_cert_datetime(date_str: str) -> Optional[datetime]:
+    """Parse OpenSSL/Python SSL notBefore/notAfter timestamp to UTC datetime."""
+    if not date_str:
+        return None
+    cleaned = " ".join(date_str.split())
+    try:
+        dt = datetime.strptime(cleaned, _CERT_DATE_FMT)
+        return dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def parse_peer_cert(
+    cert: dict[str, Any],
+    *,
+    now: Optional[datetime] = None,
+    allow_loopback: bool = False,
+) -> dict[str, Any]:
+    """Extract subject, issuer, SANs, and expiry metrics from a peer cert dict."""
+    if not cert:
+        return {
+            "subject": {},
+            "issuer": {},
+            "common_name": "",
+            "sans": [],
+            "not_before": None,
+            "not_after": None,
+            "days_remaining": None,
+            "is_expired": None,
+            "expiring_soon": None,
+            "serial_number": "",
+        }
+
+    ref_now = now or datetime.now(timezone.utc)
+    subject = {
+        k: redact_text(v, allow_loopback=allow_loopback)
+        for k, v in _flatten_rdn(cert.get("subject")).items()
+    }
+    issuer = {
+        k: redact_text(v, allow_loopback=allow_loopback)
+        for k, v in _flatten_rdn(cert.get("issuer")).items()
+    }
+
+    sans: list[str] = []
+    for kind, val in cert.get("subjectAltName", ()):
+        kind_str = str(kind)
+        val_str = str(val)
+        if kind_str.upper() in ("IP ADDRESS", "IP"):
+            val_str = redact_ip(val_str, allow_loopback=allow_loopback)
+        else:
+            val_str = redact_text(val_str, allow_loopback=allow_loopback)
+        sans.append(f"{kind_str}:{val_str}")
+
+    not_before_dt = parse_cert_datetime(str(cert.get("notBefore", "")))
+    not_after_dt = parse_cert_datetime(str(cert.get("notAfter", "")))
+
+    days_remaining: Optional[int] = None
+    is_expired: Optional[bool] = None
+    expiring_soon: Optional[bool] = None
+    if not_after_dt is not None:
+        delta = not_after_dt - ref_now
+        days_remaining = int(delta.total_seconds() // 86400)
+        is_expired = delta.total_seconds() < 0
+        expiring_soon = (not is_expired) and (days_remaining <= 30)
+
+    return {
+        "subject": subject,
+        "issuer": issuer,
+        "common_name": subject.get("commonName", ""),
+        "sans": sans,
+        "not_before": not_before_dt.isoformat() if not_before_dt else None,
+        "not_after": not_after_dt.isoformat() if not_after_dt else None,
+        "days_remaining": days_remaining,
+        "is_expired": is_expired,
+        "expiring_soon": expiring_soon,
+        "serial_number": str(cert.get("serialNumber", "")),
+    }
+
+
+def inspect_tls(
+    host: str,
+    port: int = 443,
+    *,
+    server_name: Optional[str] = None,
+    timeout: float = DEFAULT_TLS_TIMEOUT,
+    cafile: Optional[str] = None,
+    verify: bool = True,
+    fallback_unverified: bool = True,
+    allow_loopback: bool = False,
+) -> dict[str, Any]:
+    """Connect over TLS and inspect certificate metadata, SANs, and expiry."""
+    clean_host = host.strip()
+    if not clean_host:
+        raise ValueError("Target host cannot be empty.")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535, got {port}")
+    if timeout <= 0:
+        raise ValueError("Timeout must be positive.")
+
+    sni_host = (server_name or clean_host).strip()
+
+    def _connect(do_verify: bool) -> dict[str, Any]:
+        ctx = ssl.create_default_context(cafile=cafile)
+        if not do_verify:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+
+        raw_sock: Optional[socket.socket] = None
+        tls_sock: Optional[ssl.SSLSocket] = None
+        try:
+            raw_sock = socket.create_connection((clean_host, port), timeout=timeout)
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=sni_host)
+            peer_cert = tls_sock.getpeercert() or {}
+            der_bytes = tls_sock.getpeercert(binary_form=True) or b""
+            fingerprint = (
+                hashlib.sha256(der_bytes).hexdigest().upper() if der_bytes else ""
+            )
+            cipher = tls_sock.cipher()
+            return {
+                "connected": True,
+                "verified": do_verify,
+                "protocol": tls_sock.version() or "",
+                "cipher_suite": cipher[0] if cipher else "",
+                "cipher_bits": cipher[2] if cipher and len(cipher) >= 3 else None,
+                "sha256_fingerprint": fingerprint,
+                "peer_cert": peer_cert,
+            }
+        finally:
+            if tls_sock is not None:
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+            elif raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+
+    verification_error: Optional[str] = None
+    connection_error: Optional[str] = None
+    handshake: Optional[dict[str, Any]] = None
+
+    try:
+        handshake = _connect(verify)
+    except ssl.SSLCertVerificationError as exc:
+        verification_error = redact_text(str(exc), allow_loopback=allow_loopback)
+        if fallback_unverified:
+            try:
+                handshake = _connect(False)
+            except OSError as inner_exc:
+                connection_error = redact_text(
+                    str(inner_exc), allow_loopback=allow_loopback
+                )
+    except (ssl.SSLError, OSError) as exc:
+        connection_error = redact_text(str(exc), allow_loopback=allow_loopback)
+
+    if handshake is None:
+        return {
+            "target": redact_text(clean_host, allow_loopback=allow_loopback),
+            "port": port,
+            "connected": False,
+            "verified": False,
+            "protocol": "",
+            "cipher_suite": "",
+            "cipher_bits": None,
+            "sha256_fingerprint": "",
+            "verification_error": verification_error,
+            "error": connection_error or verification_error,
+            **parse_peer_cert({}, allow_loopback=allow_loopback),
+        }
+
+    parsed = parse_peer_cert(
+        handshake["peer_cert"],
+        allow_loopback=allow_loopback,
+    )
+    return {
+        "target": redact_text(clean_host, allow_loopback=allow_loopback),
+        "port": port,
+        "connected": True,
+        "verified": handshake["verified"],
+        "protocol": handshake["protocol"],
+        "cipher_suite": handshake["cipher_suite"],
+        "cipher_bits": handshake["cipher_bits"],
+        "sha256_fingerprint": handshake["sha256_fingerprint"],
+        "verification_error": verification_error,
+        "error": None,
+        **parsed,
+    }

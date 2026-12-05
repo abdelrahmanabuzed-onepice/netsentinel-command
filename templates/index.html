@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NetSentinel Command — Obsidian Diagnostics HUD</title>
+  <link rel="stylesheet" href="/static/css/obsidian.css">
+</head>
+<body>
+  <div class="hud-shell">
+    <header class="topbar">
+      <div>
+        <div class="brand-title">NetSentinel Command</div>
+        <div class="brand-sub">Obsidian &amp; Gold Network &amp; Protocol Diagnostics Command Center</div>
+      </div>
+      <div class="status-pill">
+        <span class="dot-live"></span>
+        <span>LOCAL ENGINE ONLINE &bull; 127.0.0.1</span>
+      </div>
+    </header>
+
+    <div class="layout-grid">
+      <aside>
+        <section class="panel panel-gold">
+          <h2 class="panel-title">Diagnostic Console</h2>
+          <div class="tab-bar">
+            <button type="button" class="tab-btn active" data-mode="ports">Ports</button>
+            <button type="button" class="tab-btn" data-mode="latency">Latency</button>
+            <button type="button" class="tab-btn" data-mode="dns">DNS/SPF</button>
+            <button type="button" class="tab-btn" data-mode="tls">TLS</button>
+            <button type="button" class="tab-btn" data-mode="http">HTTP</button>
+          </div>
+
+          <form id="form-ports" class="mode-form" data-mode="ports">
+            <div class="field">
+              <label for="ports-host">Target Host</label>
+              <input id="ports-host" type="text" value="127.0.0.1" required>
+            </div>
+            <div class="field">
+              <label for="ports-spec">Ports / Range</label>
+              <input id="ports-spec" type="text" value="22,80,443,8080" required>
+            </div>
+            <div class="field">
+              <label for="ports-timeout">Timeout (s)</label>
+              <input id="ports-timeout" type="number" step="0.1" min="0.1" max="15" value="1.0">
+            </div>
+            <button class="btn-primary" type="submit">Run TCP Port Scan</button>
+          </form>
+
+          <form id="form-latency" class="mode-form hidden" data-mode="latency">
+            <div class="field">
+              <label for="lat-host">Target Host</label>
+              <input id="lat-host" type="text" value="127.0.0.1" required>
+            </div>
+            <div class="field">
+              <label for="lat-port">TCP Port</label>
+              <input id="lat-port" type="number" min="1" max="65535" value="8470" required>
+            </div>
+            <div class="field">
+              <label for="lat-count">Probe Count</label>
+              <input id="lat-count" type="number" min="1" max="50" value="5" required>
+            </div>
+            <button class="btn-primary" type="submit">Measure Latency &amp; Jitter</button>
+          </form>
+
+          <form id="form-dns" class="mode-form hidden" data-mode="dns">
+            <div class="field">
+              <label for="dns-domain">Domain</label>
+              <input id="dns-domain" type="text" placeholder="example.com" required>
+            </div>
+            <button class="btn-primary" type="submit">Audit DNS / MX / SPF / DMARC</button>
+          </form>
+
+          <form id="form-tls" class="mode-form hidden" data-mode="tls">
+            <div class="field">
+              <label for="tls-host">TLS Host</label>
+              <input id="tls-host" type="text" placeholder="example.com" required>
+            </div>
+            <div class="field">
+              <label for="tls-port">TLS Port</label>
+              <input id="tls-port" type="number" min="1" max="65535" value="443" required>
+            </div>
+            <button class="btn-primary" type="submit">Inspect TLS Certificate</button>
+          </form>
+
+          <form id="form-http" class="mode-form hidden" data-mode="http">
+            <div class="field">
+              <label for="http-url">Target URL</label>
+              <input id="http-url" type="text" value="http://127.0.0.1:8470/api/health" required>
+            </div>
+            <button class="btn-primary" type="submit">Grade Security Headers</button>
+          </form>
+        </section>
+      </aside>
+
+      <main>
+        <section class="kpi-strip">
+          <div class="kpi-box">
+            <div class="kpi-label">Active Target</div>
+            <div id="kpi-target" class="kpi-val mono">-</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">Module</div>
+            <div id="kpi-mode" class="kpi-val">-</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">Score / Status</div>
+            <div id="kpi-score" class="kpi-val">-</div>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-label">Record ID</div>
+            <div id="kpi-scan-id" class="kpi-val mono">-</div>
+          </div>
+        </section>
+
+        <section class="panel panel-gold">
+          <div class="panel-header">
+            <h2 class="panel-title">Live Telemetry Output</h2>
+            <div id="export-bar" class="actions-row hidden">
+              <a id="export-html-link" class="btn-secondary" href="#" target="_blank">Export Obsidian HTML</a>
+              <a id="export-json-link" class="btn-secondary" href="#" target="_blank">Export JSON</a>
+            </div>
+          </div>
+          <pre id="diagnostic-output" class="result-output mono">Ready. Select a diagnostic probe on the left.</pre>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">SQLite Scan History (WAL)</h2>
+            <button id="refresh-history-btn" type="button" class="btn-secondary">Refresh</button>
+          </div>
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Module</th>
+                <th>Target</th>
+                <th>Score</th>
+                <th>Export</th>
+              </tr>
+            </thead>
+            <tbody id="history-body">
+              <tr><td colspan="5" class="mono">Loading history...</td></tr>
+            </tbody>
+          </table>
+        </section>
+      </main>
+    </div>
+  </div>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

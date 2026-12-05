@@ -1,0 +1,179 @@
+"""Tests for SSL/TLS certificate inspector."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import socket
+import ssl
+import threading
+from unittest.mock import MagicMock, patch
+
+from netsentinel.config import REDACTED_IP_TOKEN
+from netsentinel.tls_inspector import inspect_tls, parse_peer_cert
+
+
+def test_parse_peer_cert_valid_expiring_and_expired() -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    base_cert = {
+        "subject": ((("commonName", "vault.example.com"),),),
+        "issuer": ((("organizationName", "Obsidian CA"),), (("commonName", "Obsidian Root"),)),
+        "subjectAltName": (
+            ("DNS", "vault.example.com"),
+            ("IP Address", "198.51.100.88"),
+            ("IP Address", "127.0.0.1"),
+        ),
+        "notBefore": "Jan  1 00:00:00 2026 GMT",
+        "notAfter": "Dec 31 23:59:59 2026 GMT",
+        "serialNumber": "DEADBEEF",
+    }
+
+    valid = parse_peer_cert(base_cert, now=now, allow_loopback=True)
+    assert valid["common_name"] == "vault.example.com"
+    assert valid["issuer"]["organizationName"] == "Obsidian CA"
+    assert valid["is_expired"] is False
+    assert valid["expiring_soon"] is False
+    assert valid["days_remaining"] > 100
+    assert f"IP Address:{REDACTED_IP_TOKEN}" in valid["sans"]
+    assert "IP Address:127.0.0.1" in valid["sans"]
+
+    expiring_cert = dict(base_cert, notAfter="Jun 15 12:00:00 2026 GMT")
+    exp_soon = parse_peer_cert(expiring_cert, now=now)
+    assert exp_soon["is_expired"] is False
+    assert exp_soon["expiring_soon"] is True
+    assert exp_soon["days_remaining"] == 14
+
+    expired_cert = dict(base_cert, notAfter="May 15 12:00:00 2026 GMT")
+    expired = parse_peer_cert(expired_cert, now=now)
+    assert expired["is_expired"] is True
+    assert expired["days_remaining"] < 0
+
+
+def test_inspect_tls_with_mocked_handshake() -> None:
+    future_str = (datetime.now(timezone.utc) + timedelta(days=90)).strftime("%b %d %H:%M:%S %Y GMT")
+    fake_tls_sock = MagicMock()
+    fake_tls_sock.getpeercert.side_effect = lambda binary_form=False: (
+        b"FAKE-DER-CERT"
+        if binary_form
+        else {
+            "subject": ((("commonName", "api.example.net"),),),
+            "issuer": ((("commonName", "Test CA"),),),
+            "subjectAltName": (("DNS", "api.example.net"),),
+            "notBefore": "Jan  1 00:00:00 2026 GMT",
+            "notAfter": future_str,
+        }
+    )
+    fake_tls_sock.version.return_value = "TLSv1.3"
+    fake_tls_sock.cipher.return_value = ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+
+    fake_ctx = MagicMock()
+    fake_ctx.wrap_socket.return_value = fake_tls_sock
+
+    with patch("netsentinel.tls_inspector.socket.create_connection", return_value=MagicMock()):
+        with patch("netsentinel.tls_inspector.ssl.create_default_context", return_value=fake_ctx):
+            res = inspect_tls("api.example.net", port=443, timeout=2.0)
+
+    assert res["connected"] is True
+    assert res["verified"] is True
+    assert res["protocol"] == "TLSv1.3"
+    assert res["cipher_suite"] == "TLS_AES_256_GCM_SHA384"
+    assert res["common_name"] == "api.example.net"
+    assert res["days_remaining"] >= 89
+    assert len(res["sha256_fingerprint"]) == 64
+
+
+def test_inspect_tls_closed_port_returns_error(closed_loopback_port: int) -> None:
+    res = inspect_tls("127.0.0.1", port=closed_loopback_port, timeout=0.8, allow_loopback=True)
+    assert res["connected"] is False
+    assert res["verified"] is False
+    assert res["error"] is not None
+
+
+def test_inspect_tls_live_loopback_if_cryptography_available(tmp_path) -> None:
+    if importlib.util.find_spec("cryptography") is None:
+        return
+
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=60))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [
+                    x509.DNSName("localhost"),
+                    x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                ]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+
+    cert_file = tmp_path / "cert.pem"
+    key_file = tmp_path / "key.pem"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def _serve() -> None:
+        srv.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                raw, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                with ctx.wrap_socket(raw, server_side=True) as tls_conn:
+                    tls_conn.recv(16)
+            except OSError:
+                pass
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    try:
+        res = inspect_tls(
+            "127.0.0.1",
+            port=port,
+            server_name="localhost",
+            cafile=str(cert_file),
+            verify=True,
+            allow_loopback=True,
+        )
+        assert res["connected"] is True
+        assert res["verified"] is True
+        assert res["common_name"] == "localhost"
+        assert res["days_remaining"] >= 58
+        assert "DNS:localhost" in res["sans"]
+    finally:
+        stop.set()
+        srv.close()
+        t.join(timeout=2.0)

@@ -1,0 +1,84 @@
+"""Tests for Obsidian & Gold HTML and JSON diagnostic report exports."""
+
+from __future__ import annotations
+
+import json
+
+from netsentinel.config import REDACTED_IP_TOKEN
+from netsentinel.reporter import export_html_report, export_json_report
+
+
+def test_export_json_and_obsidian_html_report_redacts_ips_and_escapes_xss() -> None:
+    sample_report = {
+        "scan_type": "full",
+        "target": "<script>alert(1)</script> 198.51.100.5",
+        "ports": {
+            "open_count": 1,
+            "results": [
+                {
+                    "port": 8080,
+                    "state": "open",
+                    "service": "http-alt",
+                    "latency_ms": 1.25,
+                    "banner": "220 Banner from 203.0.113.99",
+                }
+            ],
+        },
+        "latency": {
+            "sent": 3,
+            "received": 3,
+            "loss_pct": 0.0,
+            "min_ms": 0.4,
+            "avg_ms": 0.6,
+            "max_ms": 0.9,
+            "p95_ms": 0.87,
+            "jitter_ms": 0.2,
+        },
+        "dns": {
+            "mail_security_score": 90,
+            "spf": {"status": "strong", "all_mechanism": "-all", "findings": ["Valid SPF"]},
+            "dmarc": {"policy": "reject", "findings": ["Valid DMARC"]},
+        },
+        "tls": {
+            "connected": True,
+            "verified": True,
+            "protocol": "TLSv1.3",
+            "cipher_suite": "TLS_AES_256_GCM_SHA384",
+            "common_name": "localhost",
+            "days_remaining": 45,
+            "not_after": "2027-01-01T00:00:00+00:00",
+            "sans": ["DNS:localhost"],
+        },
+        "http": {
+            "score": 100,
+            "grade": "A+",
+            "checks": [
+                {
+                    "header": "X-Frame-Options",
+                    "status": "pass",
+                    "score": 20,
+                    "max_score": 20,
+                    "value": "DENY",
+                    "note": "Framing restricted",
+                }
+            ],
+        },
+    }
+
+    json_str = export_json_report(sample_report)
+    parsed = json.loads(json_str)
+    assert "198.51.100.5" not in json_str
+    assert "203.0.113.99" not in json_str
+    assert REDACTED_IP_TOKEN in parsed["target"]
+
+    html_str = export_html_report(sample_report)
+    assert "#0f172a" in html_str
+    assert "#1e293b" in html_str
+    assert "#d4af37" in html_str
+    assert "#e2e8f0" in html_str
+    assert "8080" in html_str
+    assert "A+" in html_str
+    assert "198.51.100.5" not in html_str
+    assert "203.0.113.99" not in html_str
+    assert "<script>alert(1)</script>" not in html_str
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_str

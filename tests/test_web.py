@@ -1,0 +1,103 @@
+"""Offline integration tests for FastAPI Obsidian HUD and REST API."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from netsentinel.web import create_app
+
+
+def test_web_hud_static_and_health(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "web.sqlite3", allow_loopback=True)
+    client = TestClient(app)
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "NetSentinel Command" in root.text
+    assert root.headers["x-content-type-options"] == "nosniff"
+    assert root.headers["x-frame-options"] == "DENY"
+    assert "content-security-policy" in root.headers
+
+    css = client.get("/static/css/obsidian.css")
+    assert css.status_code == 200
+    assert "#0f172a" in css.text
+    assert "#d4af37" in css.text
+
+    js = client.get("/static/js/app.js")
+    assert js.status_code == 200
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+
+def test_web_api_scan_persist_and_export(
+    tmp_path: Path,
+    tcp_banner_server,
+    http_test_server,
+) -> None:
+    app = create_app(db_path=tmp_path / "api.sqlite3", allow_loopback=True)
+    client = TestClient(app)
+    host, port = tcp_banner_server
+
+    # Port scan
+    r_ports = client.post(
+        "/api/scan/ports",
+        json={"host": host, "ports": str(port), "timeout": 1.0},
+    )
+    assert r_ports.status_code == 200
+    port_body = r_ports.json()
+    assert port_body["result"]["open_count"] == 1
+    scan_id = port_body["scan_id"]
+
+    # Latency probe
+    r_lat = client.post(
+        "/api/scan/latency",
+        json={"host": host, "port": port, "count": 3, "timeout": 1.0},
+    )
+    assert r_lat.status_code == 200
+    assert r_lat.json()["result"]["received"] == 3
+
+    # HTTP security headers audit against loopback HTTP server
+    r_http = client.post(
+        "/api/audit/http",
+        json={"url": http_test_server["url"], "timeout": 2.0},
+    )
+    assert r_http.status_code == 200
+    assert r_http.json()["result"]["grade"] == "A+"
+
+    # DNS audit (mocked to guarantee 100% offline determinism)
+    mocked_dns = {
+        "domain": "example.test",
+        "records": {"A": ["127.0.0.1"], "AAAA": [], "MX": [], "NS": [], "TXT": []},
+        "spf": {"status": "strong", "all_mechanism": "-all", "findings": ["OK"], "score": 100},
+        "dmarc": {"policy": "reject", "findings": ["OK"], "score": 100},
+        "mail_security_score": 100,
+        "errors": {},
+    }
+    with patch("netsentinel.web.lookup_dns_records", return_value=mocked_dns):
+        r_dns = client.post("/api/audit/dns", json={"domain": "example.test"})
+        assert r_dns.status_code == 200
+        assert r_dns.json()["score"] == 100
+
+    # List & Export HTML / JSON
+    r_list = client.get("/api/scans?limit=10")
+    assert r_list.status_code == 200
+    assert r_list.json()["count"] >= 4
+
+    r_html = client.get(f"/api/scans/{scan_id}/export?format=html")
+    assert r_html.status_code == 200
+    assert "text/html" in r_html.headers["content-type"]
+    assert "#0f172a" in r_html.text
+    assert str(port) in r_html.text
+
+    r_json = client.get(f"/api/scans/{scan_id}/export?format=json")
+    assert r_json.status_code == 200
+    assert "application/json" in r_json.headers["content-type"]
+
+    r_del = client.delete(f"/api/scans/{scan_id}")
+    assert r_del.status_code == 200
+    assert client.get(f"/api/scans/{scan_id}").status_code == 404

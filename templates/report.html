@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NetSentinel Command — Diagnostic Report ($TARGET)</title>
+  <style>
+    :root {
+      --bg-primary: #0f172a;
+      --bg-surface: #1e293b;
+      --accent-gold: #d4af37;
+      --text-primary: #e2e8f0;
+      --text-muted: #94a3b8;
+      --border-subtle: rgba(212, 175, 55, 0.25);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --fail: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem;
+      background-color: #0f172a;
+      color: #e2e8f0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .header {
+      background: #1e293b;
+      border: 1px solid var(--border-subtle);
+      border-top: 3px solid #d4af37;
+      border-radius: 10px;
+      padding: 1.5rem 2rem;
+      margin-bottom: 1.5rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+    .brand {
+      font-size: 1.4rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: #d4af37;
+      text-transform: uppercase;
+    }
+    .subtitle {
+      color: var(--text-muted);
+      font-size: 0.9rem;
+      margin-top: 0.25rem;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    .kpi-card {
+      background: #1e293b;
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 1rem 1.25rem;
+    }
+    .kpi-label {
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    .kpi-value {
+      font-size: 1.35rem;
+      font-weight: 700;
+      color: #d4af37;
+      margin-top: 0.25rem;
+    }
+    .panel {
+      background: #1e293b;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 1.25rem 1.5rem;
+      margin-bottom: 1.25rem;
+    }
+    .panel h2 {
+      margin: 0 0 1rem 0;
+      font-size: 1.05rem;
+      color: #d4af37;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+      padding-bottom: 0.5rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+      vertical-align: top;
+    }
+    th {
+      color: #d4af37;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.85rem; }
+    .gold { color: #d4af37; font-weight: 600; }
+    .muted { color: var(--text-muted); }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge-pass, .badge-open { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
+    .badge-warn, .badge-filtered { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .badge-fail, .badge-closed { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+    .finding-list { margin: 0.5rem 0 0 1.1rem; padding: 0; }
+    .finding-item { margin-bottom: 0.35rem; }
+    pre.raw-json {
+      background: #0f172a;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 8px;
+      padding: 1rem;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      color: #cbd5e1;
+    }
+    .footer {
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.8rem;
+      margin-top: 2rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <div class="brand">NetSentinel Command // Diagnostic Report</div>
+        <div class="subtitle">Target: <span class="mono">$TARGET</span> &bull; Profile: $SCAN_TYPE &bull; Generated: $GENERATED_AT</div>
+      </div>
+      <div>
+        <span class="badge badge-$SUMMARY_CLASS">$SUMMARY_STATUS</span>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Target</div>
+        <div class="kpi-value mono">$TARGET</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Open Ports</div>
+        <div class="kpi-value">$OPEN_PORT_COUNT</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Avg Latency / Jitter</div>
+        <div class="kpi-value">$LATENCY_SUMMARY</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">HTTP Header Grade</div>
+        <div class="kpi-value">$HTTP_GRADE</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>TCP Port &amp; Banner Telemetry</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Port</th>
+            <th>State</th>
+            <th>Service</th>
+            <th>Connect RTT</th>
+            <th>Banner</th>
+          </tr>
+        </thead>
+        <tbody>
+          $PORT_ROWS
+        </tbody>
+      </table>
+    </section>
+
+    <section class="panel">
+      <h2>Latency &amp; Jitter Probe</h2>
+      <p class="mono">Sent: $LAT_SENT | Received: $LAT_RECV | Loss: $LAT_LOSS% | Min: $LAT_MIN ms | Avg: $LAT_AVG ms | Max: $LAT_MAX ms | P95: $LAT_P95 ms | Jitter: $LAT_JITTER ms</p>
+    </section>
+
+    <section class="panel">
+      <h2>DNS, SPF &amp; DMARC Audit</h2>
+      <p>Mail Security Score: <strong class="gold">$MAIL_SCORE / 100</strong> &bull; SPF Status: <strong class="mono">$SPF_STATUS</strong> ($SPF_ALL) &bull; DMARC Policy: <strong class="mono">$DMARC_POLICY</strong></p>
+      <ul class="finding-list">
+        $DNS_FINDINGS
+      </ul>
+    </section>
+
+    <section class="panel">
+      <h2>SSL / TLS Certificate Inspection</h2>
+      <p class="mono">Connected: $TLS_CONNECTED | Verified: $TLS_VERIFIED | Protocol: $TLS_PROTOCOL | Cipher: $TLS_CIPHER</p>
+      <p class="mono">Subject CN: $TLS_CN | Days Remaining: $TLS_DAYS_REMAINING | Not After: $TLS_NOT_AFTER</p>
+      <p class="mono muted">SANs: $TLS_SANS</p>
+    </section>
+
+    <section class="panel">
+      <h2>HTTP Security Headers Audit ($HTTP_GRADE — $HTTP_SCORE / 100)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Header</th>
+            <th>Status</th>
+            <th>Score</th>
+            <th>Observed Value</th>
+            <th>Diagnostic Note</th>
+          </tr>
+        </thead>
+        <tbody>
+          $HEADER_ROWS
+        </tbody>
+      </table>
+    </section>
+
+    <section class="panel">
+      <h2>Sanitized Raw JSON Payload</h2>
+      <pre class="raw-json">$PRETTY_JSON</pre>
+    </section>
+
+    <footer class="footer">
+      Generated by NetSentinel Command &bull; Public IPs redacted with [REDACTED-IP]
+    </footer>
+  </div>
+  <script id="netsentinel-report-json" type="application/json">$SAFE_SCRIPT_JSON</script>
+</body>
+</html>

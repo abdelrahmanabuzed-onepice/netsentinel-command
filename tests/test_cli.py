@@ -1,0 +1,96 @@
+"""Tests for NetSentinel CLI subcommands and bind pre-flight check."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import socket
+
+from netsentinel.cli import check_port_available, main
+
+
+def test_cli_ports_latency_sweep_and_history(
+    tmp_path: Path,
+    capsys,
+    tcp_banner_server,
+    http_test_server,
+) -> None:
+    db_file = tmp_path / "cli.sqlite3"
+    html_out = tmp_path / "out" / "report.html"
+    json_out = tmp_path / "out" / "report.json"
+    host, tcp_port = tcp_banner_server
+
+    rc_ports = main(
+        [
+            "ports",
+            host,
+            "--ports",
+            str(tcp_port),
+            "--allow-loopback",
+            "--db",
+            str(db_file),
+            "--json",
+        ]
+    )
+    assert rc_ports == 0
+    ports_payload = json.loads(capsys.readouterr().out)
+    assert ports_payload["open_count"] == 1
+
+    rc_lat = main(
+        [
+            "latency",
+            host,
+            "--port",
+            str(tcp_port),
+            "--count",
+            "2",
+            "--allow-loopback",
+            "--db",
+            str(db_file),
+            "--json",
+        ]
+    )
+    assert rc_lat == 0
+    lat_payload = json.loads(capsys.readouterr().out)
+    assert lat_payload["received"] == 2
+
+    rc_sweep = main(
+        [
+            "sweep",
+            host,
+            "--ports",
+            f"{tcp_port},{http_test_server['port']}",
+            "--latency-port",
+            str(tcp_port),
+            "--http-url",
+            http_test_server["url"],
+            "--export-html",
+            str(html_out),
+            "--export-json",
+            str(json_out),
+            "--allow-loopback",
+            "--db",
+            str(db_file),
+        ]
+    )
+    assert rc_sweep == 0
+    capsys.readouterr()
+    assert html_out.exists()
+    assert json_out.exists()
+    assert "#d4af37" in html_out.read_text(encoding="utf-8")
+
+    rc_hist = main(["history", "--db", str(db_file), "--limit", "10", "--json"])
+    assert rc_hist == 0
+    hist_payload = json.loads(capsys.readouterr().out)
+    assert hist_payload["count"] == 3
+
+
+def test_check_port_available_detects_bound_socket() -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    bound_port = sock.getsockname()[1]
+    try:
+        assert check_port_available("127.0.0.1", bound_port) is False
+    finally:
+        sock.close()

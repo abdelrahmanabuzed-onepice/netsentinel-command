@@ -1,0 +1,344 @@
+"""Command-line interface for NetSentinel Command."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import socket
+import sys
+from typing import Any, Optional, Sequence
+
+import uvicorn
+
+from netsentinel import __version__
+from netsentinel.config import (
+    DEFAULT_DB_PATH,
+    DEFAULT_DNS_TIMEOUT,
+    DEFAULT_HOST,
+    DEFAULT_HTTP_TIMEOUT,
+    DEFAULT_LATENCY_COUNT,
+    DEFAULT_LATENCY_TIMEOUT,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_PORT,
+    DEFAULT_PORT_TIMEOUT,
+    DEFAULT_TLS_TIMEOUT,
+)
+from netsentinel.dns_audit import lookup_dns_records
+from netsentinel.http_grader import audit_http_headers
+from netsentinel.latency import probe_tcp_latency
+from netsentinel.reporter import export_html_report, export_json_report
+from netsentinel.scanner import parse_port_spec, scan_ports
+from netsentinel.storage import ScanRepository
+from netsentinel.tls_inspector import inspect_tls
+from netsentinel.web import create_app
+
+
+def check_port_available(host: str, port: int) -> bool:
+    """Pre-flight non-blocking TCP socket bind probe."""
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="netsentinel",
+        description="NetSentinel Command — Network & Protocol Diagnostics CLI",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # ports
+    p_ports = sub.add_parser("ports", help="Concurrent TCP port scan & banner grab")
+    p_ports.add_argument("host", help="Target hostname or IP")
+    p_ports.add_argument("--ports", default="22,80,443,8080", help="Port list/ranges")
+    p_ports.add_argument("--timeout", type=float, default=DEFAULT_PORT_TIMEOUT)
+    p_ports.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS)
+    p_ports.add_argument("--no-banner", action="store_true")
+    p_ports.add_argument("--allow-loopback", action="store_true")
+    p_ports.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_ports.add_argument("--no-save", action="store_true")
+    p_ports.add_argument("--json", action="store_true")
+
+    # latency
+    p_lat = sub.add_parser("latency", help="TCP latency & jitter probe")
+    p_lat.add_argument("host", help="Target hostname or IP")
+    p_lat.add_argument("--port", type=int, default=443)
+    p_lat.add_argument("--count", type=int, default=DEFAULT_LATENCY_COUNT)
+    p_lat.add_argument("--timeout", type=float, default=DEFAULT_LATENCY_TIMEOUT)
+    p_lat.add_argument("--allow-loopback", action="store_true")
+    p_lat.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_lat.add_argument("--no-save", action="store_true")
+    p_lat.add_argument("--json", action="store_true")
+
+    # dns
+    p_dns = sub.add_parser("dns", help="DNS / MX / SPF / DMARC auditor")
+    p_dns.add_argument("domain", help="Target domain name")
+    p_dns.add_argument("--timeout", type=float, default=DEFAULT_DNS_TIMEOUT)
+    p_dns.add_argument("--allow-loopback", action="store_true")
+    p_dns.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_dns.add_argument("--no-save", action="store_true")
+    p_dns.add_argument("--json", action="store_true")
+
+    # tls
+    p_tls = sub.add_parser("tls", help="SSL/TLS certificate inspector")
+    p_tls.add_argument("host", help="Target hostname or IP")
+    p_tls.add_argument("--port", type=int, default=443)
+    p_tls.add_argument("--timeout", type=float, default=DEFAULT_TLS_TIMEOUT)
+    p_tls.add_argument("--no-verify", action="store_true")
+    p_tls.add_argument("--allow-loopback", action="store_true")
+    p_tls.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_tls.add_argument("--no-save", action="store_true")
+    p_tls.add_argument("--json", action="store_true")
+
+    # http
+    p_http = sub.add_parser("http", help="HTTP security headers grader")
+    p_http.add_argument("url", help="Target HTTP/HTTPS URL")
+    p_http.add_argument("--timeout", type=float, default=DEFAULT_HTTP_TIMEOUT)
+    p_http.add_argument("--no-verify", action="store_true")
+    p_http.add_argument("--allow-loopback", action="store_true")
+    p_http.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_http.add_argument("--no-save", action="store_true")
+    p_http.add_argument("--json", action="store_true")
+
+    # sweep
+    p_sweep = sub.add_parser("sweep", help="Composite diagnostic sweep + report export")
+    p_sweep.add_argument("host", help="Target hostname or IP")
+    p_sweep.add_argument("--ports", default="22,80,443,8080")
+    p_sweep.add_argument("--latency-port", type=int, default=80)
+    p_sweep.add_argument("--domain", default=None)
+    p_sweep.add_argument("--tls-port", type=int, default=None)
+    p_sweep.add_argument("--http-url", default=None)
+    p_sweep.add_argument("--timeout", type=float, default=2.0)
+    p_sweep.add_argument("--export-html", type=Path, default=None)
+    p_sweep.add_argument("--export-json", type=Path, default=None)
+    p_sweep.add_argument("--allow-loopback", action="store_true")
+    p_sweep.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_sweep.add_argument("--no-save", action="store_true")
+
+    # serve
+    p_serve = sub.add_parser("serve", help="Launch decoupled FastAPI Obsidian HUD")
+    p_serve.add_argument("--host", default=DEFAULT_HOST)
+    p_serve.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p_serve.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_serve.add_argument("--allow-loopback", action="store_true")
+
+    # history
+    p_hist = sub.add_parser("history", help="Inspect SQLite scan history")
+    p_hist.add_argument("--limit", type=int, default=20)
+    p_hist.add_argument("--type", dest="scan_type", default=None)
+    p_hist.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    p_hist.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def _print_result(data: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "ports":
+        ports_list = parse_port_spec(args.ports)
+        res = scan_ports(
+            args.host,
+            ports_list,
+            timeout=args.timeout,
+            max_workers=args.workers,
+            grab_banner=not args.no_banner,
+            allow_loopback=args.allow_loopback,
+        )
+        if not args.no_save:
+            repo = ScanRepository(db_path=args.db, allow_loopback=args.allow_loopback)
+            repo.save_scan(
+                scan_type="ports",
+                target=res["target"],
+                payload=res,
+                score=float(res["open_count"]),
+            )
+        _print_result(res, args.json)
+        return 0
+
+    if args.command == "latency":
+        res = probe_tcp_latency(
+            args.host,
+            port=args.port,
+            count=args.count,
+            timeout=args.timeout,
+            allow_loopback=args.allow_loopback,
+        )
+        if not args.no_save:
+            repo = ScanRepository(db_path=args.db, allow_loopback=args.allow_loopback)
+            repo.save_scan(
+                scan_type="latency",
+                target=f"{res['target']}:{args.port}",
+                payload=res,
+                status="completed" if res["received"] > 0 else "unreachable",
+                score=res.get("avg_ms"),
+            )
+        _print_result(res, args.json)
+        return 0
+
+    if args.command == "dns":
+        res = lookup_dns_records(
+            args.domain,
+            timeout=args.timeout,
+            allow_loopback=args.allow_loopback,
+        )
+        if not args.no_save:
+            repo = ScanRepository(db_path=args.db, allow_loopback=args.allow_loopback)
+            repo.save_scan(
+                scan_type="dns",
+                target=res["domain"],
+                payload=res,
+                score=float(res["mail_security_score"]),
+            )
+        _print_result(res, args.json)
+        return 0
+
+    if args.command == "tls":
+        res = inspect_tls(
+            args.host,
+            port=args.port,
+            timeout=args.timeout,
+            verify=not args.no_verify,
+            allow_loopback=args.allow_loopback,
+        )
+        if not args.no_save:
+            repo = ScanRepository(db_path=args.db, allow_loopback=args.allow_loopback)
+            repo.save_scan(
+                scan_type="tls",
+                target=f"{res['target']}:{args.port}",
+                payload=res,
+                status="completed" if res["connected"] else "error",
+            )
+        _print_result(res, args.json)
+        return 0
+
+    if args.command == "http":
+        res = audit_http_headers(
+            args.url,
+            timeout=args.timeout,
+            verify_tls=not args.no_verify,
+            allow_loopback=args.allow_loopback,
+        )
+        if not args.no_save:
+            repo = ScanRepository(db_path=args.db, allow_loopback=args.allow_loopback)
+            repo.save_scan(
+                scan_type="http",
+                target=res["target_url"],
+                payload=res,
+                status="completed" if res["reachable"] else "error",
+                score=float(res["score"]),
+            )
+        _print_result(res, args.json)
+        return 0
+
+    if args.command == "sweep":
+        ports_list = parse_port_spec(args.ports)
+        ports_res = scan_ports(
+            args.host,
+            ports_list,
+            timeout=args.timeout,
+            allow_loopback=args.allow_loopback,
+        )
+        lat_res = probe_tcp_latency(
+            args.host,
+            port=args.latency_port,
+            count=3,
+            timeout=args.timeout,
+            allow_loopback=args.allow_loopback,
+        )
+        composite: dict[str, Any] = {
+            "scan_type": "full",
+            "target": ports_res["target"],
+            "ports": ports_res,
+            "latency": lat_res,
+        }
+        if args.domain:
+            composite["dns"] = lookup_dns_records(
+                args.domain,
+                timeout=args.timeout,
+                allow_loopback=args.allow_loopback,
+            )
+        if args.tls_port:
+            composite["tls"] = inspect_tls(
+                args.host,
+                port=args.tls_port,
+                timeout=args.timeout,
+                allow_loopback=args.allow_loopback,
+            )
+        if args.http_url:
+            composite["http"] = audit_http_headers(
+                args.http_url,
+                timeout=args.timeout,
+                allow_loopback=args.allow_loopback,
+            )
+
+        if not args.no_save:
+            repo = ScanRepository(db_path=args.db, allow_loopback=args.allow_loopback)
+            repo.save_scan(
+                scan_type="full",
+                target=ports_res["target"],
+                payload=composite,
+            )
+
+        if args.export_html:
+            args.export_html.parent.mkdir(parents=True, exist_ok=True)
+            args.export_html.write_text(
+                export_html_report(composite, allow_loopback=args.allow_loopback),
+                encoding="utf-8",
+            )
+        if args.export_json:
+            args.export_json.parent.mkdir(parents=True, exist_ok=True)
+            args.export_json.write_text(
+                export_json_report(composite, allow_loopback=args.allow_loopback),
+                encoding="utf-8",
+            )
+        _print_result(composite, True)
+        return 0
+
+    if args.command == "history":
+        repo = ScanRepository(db_path=args.db)
+        rows = repo.list_scans(limit=args.limit, scan_type=args.scan_type)
+        _print_result({"count": len(rows), "scans": rows}, args.json)
+        return 0
+
+    if args.command == "serve":
+        if not check_port_available(args.host, args.port):
+            print(
+                f"Error: {args.host}:{args.port} is already in use or cannot be bound.",
+                file=sys.stderr,
+            )
+            return 1
+        app = create_app(db_path=args.db, allow_loopback=args.allow_loopback)
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
