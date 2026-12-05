@@ -220,3 +220,82 @@ def export_html_report(
         PRETTY_JSON=html.escape(pretty_json, quote=False),
         SAFE_SCRIPT_JSON=safe_script_json,
     )
+
+
+def export_markdown_report(
+    report: Mapping[str, Any],
+    *,
+    allow_loopback: bool = False,
+) -> str:
+    """Render a redacted Markdown diagnostic summary for sharing or AI triage."""
+    sanitized = sanitize_data(dict(report), allow_loopback=allow_loopback)
+    norm = _normalize_report_sections(sanitized)
+    lines = [
+        f"# NetSentinel Diagnostic Report — `{norm['target']}`",
+        "",
+        f"- **Scan Type:** `{norm['scan_type'].upper()}`",
+        f"- **Generated At:** `{norm['generated_at']}`",
+        "",
+    ]
+
+    ports_sec = norm["ports"]
+    if ports_sec:
+        lines.extend([
+            f"## Open Ports ({ports_sec.get('open_count', 0)})",
+            "",
+            "| Port | State | Service | Latency (ms) | Banner |",
+            "| ---: | --- | --- | ---: | --- |",
+        ])
+        for item in ports_sec.get("results") or []:
+            banner = str(item.get("banner") or "-").replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| {item.get('port', '-')} | {str(item.get('state', '')).upper()} | "
+                f"{item.get('service', '-')} | {item.get('latency_ms', '-')} | `{banner}` |"
+            )
+        lines.append("")
+
+    lat_sec = norm["latency"]
+    if lat_sec:
+        lines.extend([
+            "## TCP Latency & Jitter",
+            "",
+            f"- **Sent / Received:** {lat_sec.get('sent', 0)} / {lat_sec.get('received', 0)} (Loss: {lat_sec.get('loss_pct', '-')}%)",
+            f"- **Min / Avg / P95 / Max (ms):** {lat_sec.get('min_ms', '-')} / {lat_sec.get('avg_ms', '-')} / {lat_sec.get('p95_ms', '-')} / {lat_sec.get('max_ms', '-')}",
+            f"- **Jitter (ms):** {lat_sec.get('jitter_ms', '-')}",
+            "",
+        ])
+
+    dns_sec = norm["dns"]
+    if dns_sec:
+        spf = dns_sec.get("spf") or {}
+        dmarc = dns_sec.get("dmarc") or {}
+        lines.extend([
+            "## DNS & Mail Security",
+            "",
+            f"- **Mail Security Score:** {dns_sec.get('mail_security_score', '-')}/100",
+            f"- **SPF:** `{spf.get('status', 'N/A')}` (`{spf.get('all_mechanism', 'none')}`)",
+            f"- **DMARC:** `{dmarc.get('policy', 'N/A')}`",
+            "",
+        ])
+
+    tls_sec = norm["tls"]
+    if tls_sec:
+        lines.extend([
+            "## TLS Inspection",
+            "",
+            f"- **Connected / Verified:** {tls_sec.get('connected', False)} / {tls_sec.get('verified', False)}",
+            f"- **Protocol / Cipher:** `{tls_sec.get('protocol', '-')}` / `{tls_sec.get('cipher_suite', '-')}`",
+            f"- **Days Remaining:** {tls_sec.get('days_remaining', '-')}",
+            "",
+        ])
+
+    http_sec = norm["http"]
+    if http_sec:
+        lines.extend([
+            "## HTTP Security Headers",
+            "",
+            f"- **Grade / Score:** **{http_sec.get('grade', 'N/A')}** ({http_sec.get('score', 0)}/100)",
+            "",
+        ])
+
+    return "\n".join(lines).rstrip() + "\n"

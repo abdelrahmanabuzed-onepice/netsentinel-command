@@ -25,7 +25,7 @@ from netsentinel.config import (
 from netsentinel.dns_audit import lookup_dns_records
 from netsentinel.http_grader import audit_http_headers
 from netsentinel.latency import probe_tcp_latency
-from netsentinel.reporter import export_html_report, export_json_report
+from netsentinel.reporter import export_html_report, export_json_report, export_markdown_report
 from netsentinel.scanner import parse_port_spec, scan_ports
 from netsentinel.storage import ScanRepository
 from netsentinel.tls_inspector import inspect_tls
@@ -331,7 +331,7 @@ def create_app(
     @app.get("/api/scans/{scan_id}/export")
     def api_export_scan(
         scan_id: int,
-        format: Literal["html", "json"] = Query(default="html"),
+        format: Literal["html", "json", "md"] = Query(default="html"),
     ) -> Response:
         record = repo.get_scan(scan_id)
         if record is None:
@@ -344,6 +344,15 @@ def create_app(
                 media_type="application/json; charset=utf-8",
                 headers={
                     "Content-Disposition": f'attachment; filename="netsentinel-scan-{scan_id}.json"'
+                },
+            )
+        if format == "md":
+            md_doc = export_markdown_report(record, allow_loopback=allow_loopback)
+            return Response(
+                content=md_doc,
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="netsentinel-scan-{scan_id}.md"'
                 },
             )
 

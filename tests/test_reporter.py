@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from netsentinel.config import REDACTED_IP_TOKEN
-from netsentinel.reporter import export_html_report, export_json_report
+from netsentinel.reporter import export_html_report, export_json_report, export_markdown_report
 
 
 def test_export_json_and_obsidian_html_report_redacts_ips_and_escapes_xss() -> None:
@@ -86,3 +86,11 @@ def test_export_json_and_obsidian_html_report_redacts_ips_and_escapes_xss() -> N
     comment_injection = export_html_report({"target": "<!--</script><script>alert(2)</script>"})
     assert "<!--" not in comment_injection
     assert "</script><script>" not in comment_injection
+
+    md_str = export_markdown_report(sample_report)
+    assert "# NetSentinel Diagnostic Report" in md_str
+    assert "8080" in md_str
+    assert "A+" in md_str
+    assert "198.51.100.5" not in md_str
+    assert "203.0.113.99" not in md_str
+    assert REDACTED_IP_TOKEN in md_str
