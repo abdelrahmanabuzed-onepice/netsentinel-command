@@ -26,8 +26,8 @@ from netsentinel.config import (
 )
 from netsentinel.dns_audit import lookup_dns_records
 from netsentinel.http_grader import audit_http_headers
-from netsentinel.latency import probe_tcp_latency
-from netsentinel.reporter import export_html_report, export_json_report
+from netsentinel.latency import format_stability_summary, probe_tcp_latency
+from netsentinel.reporter import export_html_report, export_json_report, export_sarif_report
 from netsentinel.scanner import parse_port_spec, scan_ports
 from netsentinel.storage import ScanRepository
 from netsentinel.tls_inspector import inspect_tls
@@ -88,8 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_lat.add_argument("--json", action="store_true")
 
     # dns
-    p_dns = sub.add_parser("dns", help="DNS / MX / SPF / DMARC auditor")
+    p_dns = sub.add_parser("dns", help="DNS / MX / SPF / DMARC / DKIM auditor")
     p_dns.add_argument("domain", help="Target domain name")
+    p_dns.add_argument("--dkim-selector", action="append", default=[], help="DKIM selector(s) to check (repeatable or comma-separated)")
     p_dns.add_argument("--timeout", type=float, default=DEFAULT_DNS_TIMEOUT)
     p_dns.add_argument("--allow-loopback", action="store_true")
     p_dns.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
@@ -128,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sweep.add_argument("--timeout", type=float, default=2.0)
     p_sweep.add_argument("--export-html", type=Path, default=None)
     p_sweep.add_argument("--export-json", type=Path, default=None)
+    p_sweep.add_argument("--export-sarif", type=Path, default=None)
     p_sweep.add_argument("--allow-loopback", action="store_true")
     p_sweep.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
     p_sweep.add_argument("--no-save", action="store_true")
@@ -206,14 +208,21 @@ def _run_command(args: argparse.Namespace) -> int:
                 status="completed" if res["received"] > 0 else "unreachable",
                 score=res.get("avg_ms"),
             )
-        _print_result(res, args.json)
+        if args.json:
+            _print_result(res, True)
+        else:
+            print(format_stability_summary(res))
         return 0
 
     if args.command == "dns":
+        selectors: list[str] = []
+        for entry in getattr(args, "dkim_selector", []) or []:
+            selectors.extend(s.strip() for s in entry.split(",") if s.strip())
         res = lookup_dns_records(
             args.domain,
             timeout=args.timeout,
             allow_loopback=args.allow_loopback,
+            dkim_selectors=selectors or None,
         )
         if not args.no_save:
             repo = ScanRepository(db_path=args.db, allow_loopback=args.allow_loopback)
@@ -323,6 +332,12 @@ def _run_command(args: argparse.Namespace) -> int:
             args.export_json.parent.mkdir(parents=True, exist_ok=True)
             args.export_json.write_text(
                 export_json_report(composite, allow_loopback=args.allow_loopback),
+                encoding="utf-8",
+            )
+        if args.export_sarif:
+            args.export_sarif.parent.mkdir(parents=True, exist_ok=True)
+            args.export_sarif.write_text(
+                export_sarif_report(composite, allow_loopback=args.allow_loopback),
                 encoding="utf-8",
             )
         _print_result(composite, True)

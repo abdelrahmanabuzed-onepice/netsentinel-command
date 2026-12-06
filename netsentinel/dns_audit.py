@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import socket
 from typing import Any, Optional, Sequence
 
@@ -235,6 +237,8 @@ def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str
     rua = [redact_text(x.strip(), allow_loopback=allow_loopback) for x in tags.get("rua", "").split(",") if x.strip()]
     ruf = [redact_text(x.strip(), allow_loopback=allow_loopback) for x in tags.get("ruf", "").split(",") if x.strip()]
     sp = tags.get("sp", policy).lower()
+    adkim = tags.get("adkim", "r").lower()
+    aspf = tags.get("aspf", "r").lower()
 
     findings: list[str] = []
     if policy == "reject":
@@ -256,6 +260,9 @@ def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str
     else:
         findings.append("Missing 'rua=' aggregate reporting URI.")
 
+    if adkim == "s" or aspf == "s":
+        findings.append(f"Strict identifier alignment configured (adkim={adkim}, aspf={aspf}).")
+
     if pct < 100:
         score = max(10, score - 15)
         findings.append(f"Partial rollout 'pct={pct}' applies policy to only {pct}% of traffic.")
@@ -269,10 +276,247 @@ def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str
         "score": score,
         "policy": policy,
         "subdomain_policy": sp,
+        "adkim": adkim,
+        "aspf": aspf,
         "pct": pct,
         "rua": rua,
         "ruf": ruf,
         "tags": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in tags.items()},
+        "findings": findings,
+        "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+    }
+
+
+def _estimate_dkim_key_bits(key_type: str, b64_key: str) -> Optional[int]:
+    """Estimate key bit length from a DKIM base64 public key ('p=' tag)."""
+    compact = "".join(b64_key.split())
+    if not compact:
+        return 0
+    padded = compact + ("=" * ((4 - len(compact) % 4) % 4))
+    try:
+        der = base64.b64decode(padded, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if key_type == "ed25519":
+        return len(der) * 8 if len(der) >= 32 else None
+    byte_len = len(der)
+    if byte_len >= 520:
+        return 4096
+    if byte_len >= 260:
+        return 2048
+    if byte_len >= 130:
+        return 1024
+    return max(256, byte_len * 8)
+
+
+def parse_dkim_record(
+    record: str,
+    *,
+    selector: str = "",
+    allow_loopback: bool = False,
+) -> dict[str, Any]:
+    """Parse and audit a DKIM TXT record per RFC 6376."""
+    cleaned = _normalize_txt(record)
+    if not cleaned:
+        return {
+            "selector": selector,
+            "present": False,
+            "valid": False,
+            "revoked": False,
+            "status": "missing",
+            "score": 0,
+            "key_type": None,
+            "key_bits": None,
+            "flags": [],
+            "findings": ["No DKIM TXT record found."],
+            "raw_record": "",
+        }
+
+    tags: dict[str, str] = {}
+    for part in cleaned.split(";"):
+        chunk = part.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        k, v = chunk.split("=", 1)
+        tags[k.strip().lower()] = v.strip()
+
+    version = tags.get("v", "DKIM1")
+    if tags.get("v") and version.upper() != "DKIM1":
+        return {
+            "selector": selector,
+            "present": True,
+            "valid": False,
+            "revoked": False,
+            "status": "invalid",
+            "score": 0,
+            "key_type": tags.get("k", "rsa").lower(),
+            "key_bits": None,
+            "flags": [],
+            "findings": [f"Unsupported DKIM version 'v={redact_text(version, allow_loopback=allow_loopback)}' (expected DKIM1)."],
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+        }
+
+    if "p" not in tags:
+        return {
+            "selector": selector,
+            "present": True,
+            "valid": False,
+            "revoked": False,
+            "status": "invalid",
+            "score": 0,
+            "key_type": tags.get("k", "rsa").lower(),
+            "key_bits": None,
+            "flags": [],
+            "findings": ["DKIM record is missing required 'p=' public key tag."],
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+        }
+
+    key_type = tags.get("k", "rsa").lower() or "rsa"
+    pub_b64 = tags["p"]
+    flags = [f.strip().lower() for f in tags.get("t", "").split(":") if f.strip()]
+    findings: list[str] = []
+
+    if pub_b64 == "":
+        return {
+            "selector": selector,
+            "present": True,
+            "valid": False,
+            "revoked": True,
+            "status": "revoked",
+            "score": 0,
+            "key_type": key_type,
+            "key_bits": 0,
+            "flags": flags,
+            "findings": ["Empty 'p=' tag: DKIM key is explicitly revoked and cannot sign mail."],
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+        }
+
+    key_bits = _estimate_dkim_key_bits(key_type, pub_b64)
+    if key_bits is None:
+        return {
+            "selector": selector,
+            "present": True,
+            "valid": False,
+            "revoked": False,
+            "status": "invalid",
+            "score": 10,
+            "key_type": key_type,
+            "key_bits": None,
+            "flags": flags,
+            "findings": ["Malformed base64 public key in 'p=' tag."],
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+        }
+
+    score = 100
+    status = "strong"
+    if key_type == "rsa" and key_bits < 2048:
+        score = 65 if key_bits >= 1024 else 25
+        status = "weak" if key_bits >= 1024 else "critical"
+        findings.append(f"RSA key ~{key_bits} bits detected; recommend >= 2048 bits.")
+    else:
+        findings.append(f"Valid {key_type.upper()} public key (~{key_bits} bits).")
+
+    if "y" in flags:
+        score = max(20, score - 25)
+        if status == "strong":
+            status = "moderate"
+        findings.append("Testing flag 't=y' is enabled; receivers do not enforce DKIM in strict mode.")
+    if "s" in flags:
+        findings.append("Strict domain alignment flag 't=s' enabled.")
+
+    return {
+        "selector": selector,
+        "present": True,
+        "valid": True,
+        "revoked": False,
+        "status": status,
+        "score": max(0, min(100, score)),
+        "key_type": key_type,
+        "key_bits": key_bits,
+        "flags": flags,
+        "findings": findings,
+        "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+    }
+
+
+def parse_mta_sts_record(record: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+    """Parse and audit an _mta-sts TXT record per RFC 8461."""
+    cleaned = _normalize_txt(record)
+    if not cleaned:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "missing",
+            "id": None,
+            "findings": ["No MTA-STS (_mta-sts) DNS TXT record published."],
+            "raw_record": "",
+        }
+    parts = [p.strip() for p in cleaned.split(";") if p.strip()]
+    tags: dict[str, str] = {}
+    for p in parts:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            tags[k.strip().lower()] = v.strip()
+    version = tags.get("v", "")
+    sts_id = tags.get("id")
+    findings: list[str] = []
+    valid = version.upper() == "STSV1" and bool(sts_id)
+    if version.upper() != "STSV1":
+        findings.append("MTA-STS record does not declare v=STSv1.")
+    if not sts_id:
+        findings.append("MTA-STS record missing required 'id' policy serial tag.")
+    elif not findings:
+        findings.append(f"Valid RFC 8461 MTA-STS advertisement (id={sts_id}).")
+    return {
+        "present": True,
+        "valid": valid,
+        "status": "present" if valid else "invalid",
+        "id": sts_id,
+        "findings": findings,
+        "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+    }
+
+
+def parse_bimi_record(record: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+    """Parse and audit a default._bimi TXT record per the BIMI draft standard."""
+    cleaned = _normalize_txt(record)
+    if not cleaned:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "missing",
+            "logo_url": "",
+            "authority_url": "",
+            "findings": ["No BIMI (default._bimi) DNS TXT record published."],
+            "raw_record": "",
+        }
+    parts = [p.strip() for p in cleaned.split(";") if p.strip()]
+    tags: dict[str, str] = {}
+    for p in parts:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            tags[k.strip().lower()] = v.strip()
+    version = tags.get("v", "")
+    logo_url = tags.get("l", "")
+    authority_url = tags.get("a", "")
+    findings: list[str] = []
+    valid = version.upper() == "BIMI1" and logo_url.lower().startswith("https://")
+    if version.upper() != "BIMI1":
+        findings.append("BIMI record does not declare v=BIMI1.")
+    if not logo_url:
+        findings.append("BIMI record missing 'l=' brand logo SVG URI.")
+    elif not logo_url.lower().startswith("https://"):
+        findings.append("BIMI 'l=' logo URI must use HTTPS.")
+    if authority_url and not authority_url.lower().startswith("https://"):
+        findings.append("BIMI 'a=' VMC certificate URI should use HTTPS.")
+    if valid and not findings:
+        findings.append("Valid BIMI advertisement published (requires DMARC p=quarantine/reject).")
+    return {
+        "present": True,
+        "valid": valid,
+        "status": "present" if valid else "invalid",
+        "logo_url": redact_text(logo_url, allow_loopback=allow_loopback),
+        "authority_url": redact_text(authority_url, allow_loopback=allow_loopback),
         "findings": findings,
         "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
     }
@@ -306,7 +550,9 @@ def _resolve_type(
         return _extract_answers(ans), None
     except Exception as exc:
         exc_name = type(exc).__name__
-        if exc_name in ("NXDOMAIN", "NoAnswer", "YXDOMAIN"):
+        if exc_name in ("NXDOMAIN", "NoAnswer", "YXDOMAIN") or (
+            exc_name == "KeyError" and "NXDOMAIN" in str(exc)
+        ):
             return [], None
         return [], f"{exc_name}: {exc}"
 
@@ -330,11 +576,14 @@ def lookup_dns_records(
     resolver: Optional[Any] = None,
     timeout: float = DEFAULT_DNS_TIMEOUT,
     allow_loopback: bool = False,
+    dkim_selectors: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
-    """Query DNS (A, AAAA, MX, NS, TXT) and audit SPF + DMARC policies."""
+    """Query DNS (A, AAAA, MX, NS, TXT) and audit SPF, DMARC, MTA-STS, BIMI, and optional DKIM selectors."""
+    if any(ch in domain for ch in ("\r", "\n", "\x00")) or "%0d" in domain.lower() or "%0a" in domain.lower():
+        raise ValueError("Domain contains forbidden control characters (CRLF/NUL).")
     clean_domain = domain.strip().rstrip(".").lower()
-    if not clean_domain:
-        raise ValueError("Domain cannot be empty.")
+    if not clean_domain or any(ch.isspace() for ch in clean_domain):
+        raise ValueError("Domain cannot be empty or contain whitespace.")
 
     active_resolver = resolver
     if active_resolver is None and HAS_DNSPYTHON:
@@ -349,7 +598,10 @@ def lookup_dns_records(
     mx_records: list[dict[str, Any]] = []
     ns_records: list[str] = []
     txt_records: list[str] = []
+    caa_records: list[str] = []
     dmarc_txt_records: list[str] = []
+    mta_sts_txt_records: list[str] = []
+    bimi_txt_records: list[str] = []
 
     if active_resolver is not None:
         raw_a, err_a = _resolve_type(active_resolver, clean_domain, "A")
@@ -391,6 +643,25 @@ def lookup_dns_records(
         if err_dmarc:
             errors["DMARC"] = redact_text(err_dmarc, allow_loopback=allow_loopback)
         dmarc_txt_records = [_normalize_txt(t) for t in raw_dmarc]
+
+        raw_caa, err_caa = _resolve_type(active_resolver, clean_domain, "CAA")
+        if err_caa:
+            errors["CAA"] = redact_text(err_caa, allow_loopback=allow_loopback)
+        caa_records = [redact_text(c, allow_loopback=allow_loopback) for c in raw_caa]
+
+        raw_sts, err_sts = _resolve_type(
+            active_resolver, f"_mta-sts.{clean_domain}", "TXT"
+        )
+        if err_sts:
+            errors["MTA_STS"] = redact_text(err_sts, allow_loopback=allow_loopback)
+        mta_sts_txt_records = [_normalize_txt(t) for t in raw_sts]
+
+        raw_bimi, err_bimi = _resolve_type(
+            active_resolver, f"default._bimi.{clean_domain}", "TXT"
+        )
+        if err_bimi:
+            errors["BIMI"] = redact_text(err_bimi, allow_loopback=allow_loopback)
+        bimi_txt_records = [_normalize_txt(t) for t in raw_bimi]
     else:
         a_records = _fallback_socket_ips(clean_domain, socket.AF_INET)
         aaaa_records = _fallback_socket_ips(clean_domain, socket.AF_INET6)
@@ -421,19 +692,67 @@ def lookup_dns_records(
     else:
         dmarc_audit = parse_dmarc_record("", allow_loopback=allow_loopback)
 
+    sts_candidates = [t for t in mta_sts_txt_records if "stsv1" in t.lower()]
+    mta_sts_audit = parse_mta_sts_record(
+        sts_candidates[0] if sts_candidates else (mta_sts_txt_records[0] if mta_sts_txt_records else ""),
+        allow_loopback=allow_loopback,
+    )
+    bimi_candidates = [t for t in bimi_txt_records if "bimi1" in t.lower()]
+    bimi_audit = parse_bimi_record(
+        bimi_candidates[0] if bimi_candidates else (bimi_txt_records[0] if bimi_txt_records else ""),
+        allow_loopback=allow_loopback,
+    )
+
     overall_score = round((spf_audit["score"] + dmarc_audit["score"]) / 2)
 
-    return {
+    dkim_summary: Optional[dict[str, Any]] = None
+    if dkim_selectors:
+        cleaned_selectors = [s.strip() for s in dkim_selectors if s and s.strip()]
+        dkim_results: list[dict[str, Any]] = []
+        for sel in cleaned_selectors:
+            qname = f"{sel}._domainkey.{clean_domain}"
+            if active_resolver is not None:
+                raw_dkim, err_dkim = _resolve_type(active_resolver, qname, "TXT")
+                if err_dkim:
+                    errors[f"DKIM:{sel}"] = redact_text(err_dkim, allow_loopback=allow_loopback)
+                norm_dkim = [_normalize_txt(t) for t in raw_dkim]
+                candidate = next(
+                    (t for t in norm_dkim if "p=" in t.lower() or t.lower().startswith("v=dkim1")),
+                    norm_dkim[0] if norm_dkim else "",
+                )
+            else:
+                candidate = ""
+            dkim_results.append(
+                parse_dkim_record(candidate, selector=sel, allow_loopback=allow_loopback)
+            )
+        valid_scores = [r["score"] for r in dkim_results if r["valid"]]
+        found_count = sum(1 for r in dkim_results if r["present"])
+        dkim_best = max(valid_scores) if valid_scores else 0
+        overall_score = round((spf_audit["score"] + dmarc_audit["score"] + dkim_best) / 3)
+        dkim_summary = {
+            "selectors_checked": cleaned_selectors,
+            "found_count": found_count,
+            "best_score": dkim_best,
+            "results": dkim_results,
+        }
+
+    result = {
         "domain": clean_domain,
         "records": {
             "A": [redact_ip(ip, allow_loopback=allow_loopback) for ip in a_records],
             "AAAA": [redact_ip(ip, allow_loopback=allow_loopback) for ip in aaaa_records],
             "MX": mx_records,
             "NS": ns_records,
+            "CAA": caa_records,
             "TXT": [redact_text(t, allow_loopback=allow_loopback) for t in txt_records],
         },
         "spf": spf_audit,
         "dmarc": dmarc_audit,
+        "mta_sts": mta_sts_audit,
+        "bimi": bimi_audit,
         "mail_security_score": overall_score,
         "errors": errors,
     }
+    if dkim_summary is not None:
+        result["dkim"] = dkim_summary
+    return result

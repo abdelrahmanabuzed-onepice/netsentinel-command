@@ -48,3 +48,92 @@ def test_audit_http_headers_unreachable_port(closed_loopback_port: int) -> None:
     assert result["reachable"] is False
     assert result["grade"] == "F"
     assert result["error"] is not None
+
+
+def test_csp_frame_ancestors_parity_and_cookie_advisories() -> None:
+    headers = {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+        "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin",
+        "Set-Cookie": "sid=abc123; Path=/",
+    }
+    graded = grade_security_headers(headers, is_https=True)
+    assert graded["score"] == 100
+    assert graded["grade"] == "A+"
+    xfo_chk = next(c for c in graded["checks"] if c["header"] == "X-Frame-Options")
+    assert xfo_chk["status"] == "pass"
+    assert "frame-ancestors" in xfo_chk["value"]
+
+    adv_headers = {a["header"]: a for a in graded["advisories"]}
+    assert "Set-Cookie" in adv_headers
+    assert "HttpOnly" in adv_headers["Set-Cookie"]["note"]
+    assert "Secure" in adv_headers["Set-Cookie"]["note"]
+    assert "SameSite" in adv_headers["Set-Cookie"]["note"]
+    assert "Permissions-Policy" in adv_headers
+    assert "Cross-Origin-Opener-Policy" in adv_headers
+
+
+def test_cors_wildcard_and_credentials_advisories() -> None:
+    risky = grade_security_headers(
+        {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Credentials": "true",
+        },
+        is_https=True,
+    )
+    cors_adv = next(a for a in risky["advisories"] if a["header"] == "Access-Control-Allow-Origin")
+    assert cors_adv["severity"] == "HIGH"
+    assert "Credentials" in cors_adv["note"]
+
+    wildcard_only = grade_security_headers({"Access-Control-Allow-Origin": "*"}, is_https=True)
+    cors_low = next(a for a in wildcard_only["advisories"] if a["header"] == "Access-Control-Allow-Origin")
+    assert cors_low["severity"] == "LOW"
+
+
+def test_audit_http_headers_blocks_crlf_and_ssrf_targets() -> None:
+    import pytest
+
+    for bad_url in (
+        "https://example.com\r\nX-Inject: 1",
+        "https://example.com/%0d%0aSet-Cookie: a=b",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://127.0.0.1:8080/",
+    ):
+        with pytest.raises(ValueError):
+            audit_http_headers(bad_url, timeout=0.5, allow_loopback=False)
+
+    # Even with allow_loopback=True, link-local cloud IMDS targets must remain blocked
+    with pytest.raises(ValueError, match="link-local/cloud metadata"):
+        audit_http_headers("http://169.254.169.254/latest/meta-data/", timeout=0.5, allow_loopback=True)
+
+
+def test_ssrf_blocks_unspecified_ipv6_imds_internal_nul_and_dns_rebinding(monkeypatch) -> None:
+    import socket
+    import pytest
+    from netsentinel.tls_inspector import inspect_tls
+
+    for bad_url in (
+        "https://example.com/%00test",
+        "http://0.0.0.0/",
+        "http://[::]/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://service.internal/secret",
+    ):
+        with pytest.raises(ValueError):
+            audit_http_headers(bad_url, timeout=0.5, allow_loopback=True)
+
+    # DNS rebinding to IMDS must be rejected before either HTTP or TLS connect runs
+    monkeypatch.setattr(
+        "netsentinel.privacy.socket.getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))],
+    )
+    with pytest.raises(ValueError, match="link-local/cloud metadata"):
+        audit_http_headers("https://rebind.example.org/", timeout=0.5, allow_loopback=True)
+    with pytest.raises(ValueError, match="link-local/cloud metadata"):
+        inspect_tls("rebind.example.org", timeout=0.5, allow_loopback=True)
+
+
+

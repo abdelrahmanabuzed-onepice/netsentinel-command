@@ -1,5 +1,9 @@
 # NetSentinel Command
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![FastAPI + SQLite WAL](https://img.shields.io/badge/HUD-FastAPI_WAL-0ea5e9)](templates/index.html)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-NetSentinel-34d399)](https://abdelrahmanabuzed-onepice.github.io/#netsentinel-command)
+
 **NetSentinel Command** is a Python 3.9+ Network & Protocol Diagnostics Command Center featuring a dark Obsidian & Gold (`#0f172a` / `#1e293b` / `#d4af37`, `#e2e8f0` text) FastAPI web HUD and CLI, engineered with decoupled templates, SQLite WAL persistence, and strict public IP privacy redaction.
 
 ## Implemented Capabilities
@@ -69,3 +73,13 @@ All tests under `tests/` run **100% offline** using `127.0.0.1` loopback TCP/HTT
 ```bash
 python -m pytest -v
 ```
+
+## Author
+
+**Abdelrahman Abouzed**
+- GitHub Profile: [Abdelrahman Abouzed (`@abdelrahmanabuzed-onepice`)](https://github.com/abdelrahmanabuzed-onepice)
+- Engineering Portfolio: [NetSentinel Command Overview](https://abdelrahmanabuzed-onepice.github.io/#netsentinel-command)
+- Related Tools: [Network Intelligence Suite](https://github.com/abdelrahmanabuzed-onepice/network-intel-suite) • [Network Protocol Auditor](https://github.com/abdelrahmanabuzed-onepice/network-protocol-auditor)
+- LinkedIn: [Abdelrahman Abouzed on LinkedIn](https://www.linkedin.com/in/abdelrahman-abouzed/)
+
+**بالعربية:** مركز فحص الشبكات والبروتوكولات بواجهة **FastAPI Obsidian** لفحص المنافذ، زمن الاستجابة، سجلات البريد (**SPF/DMARC/DKIM/MTA-STS**)، شهادات **TLS** وكشف وكلاء الفحص المحليين مع تقارير **SARIF/HTML** منقحة.

@@ -91,3 +91,81 @@ def test_sanitize_data_recursive() -> None:
     assert clean["peers"] == [REDACTED_IP_TOKEN, REDACTED_IP_TOKEN]
     assert "pass123" not in clean["nested"]["note"]
     assert "198.51.100.9" not in clean["nested"]["note"]
+
+
+def test_redact_text_masks_bearer_and_api_tokens() -> None:
+    sample = "Authorization: Bearer mySecretToken12345 groq=gsk_AbCdEfGhIjKlMnOpQr sg=SG.abc1234567.xyz1234567890"
+    cleaned = redact_text(sample)
+    assert "mySecretToken12345" not in cleaned
+    assert "gsk_AbCdEfGhIjKlMnOpQr" not in cleaned
+    assert "SG.abc1234567.xyz1234567890" not in cleaned
+    assert "[REDACTED-TOKEN]" in cleaned
+    assert "[REDACTED-API-KEY]" in cleaned
+
+
+def test_redact_text_masks_single_token_urls_win_profiles_and_extended_keys() -> None:
+    sample = (
+        r"C:\Users\abdelrahman\Desktop\scan.log & C:\Users\Public\shared.txt "
+        "https://ghp_secretToken123456@github.com/org/repo "
+        "https://example.com/user@domain.com "
+        "github_pat_12345678901234567890 AIzaSyAbcdef123456789012345678 "
+        "AKIAIOSFODNN7EXAMPLE xoxb-1234567890-abcdef"
+    )
+    cleaned = redact_text(sample)
+    assert r"C:\Users\[REDACTED-USER]\Desktop\scan.log" in cleaned
+    assert r"C:\Users\Public\shared.txt" in cleaned
+    assert "abdelrahman" not in cleaned
+    assert "https://[REDACTED]@github.com/org/repo" in cleaned
+    assert "https://example.com/user@domain.com" in cleaned
+    assert "ghp_secretToken123456" not in cleaned
+    assert "github_pat_12345678901234567890" not in cleaned
+    assert "AIzaSyAbcdef123456789012345678" not in cleaned
+    assert "AKIAIOSFODNN7EXAMPLE" not in cleaned
+    assert "xoxb-1234567890-abcdef" not in cleaned
+
+
+def test_redact_text_extended_kv_auth_and_forward_slash_win_paths_idempotent() -> None:
+    sample = (
+        "Authorization: Basic dXNlcjpwYXNz Token tokSecret99 "
+        "x-api-key=secret-key-999 password=mySecretValue "
+        "C:/Users/abdelrahman/logs/run.log C:/Users/Public/ok.log C:/Users/All Users/cfg.ini"
+    )
+    once = redact_text(sample)
+    twice = redact_text(once)
+    assert once == twice
+    assert "dXNlcjpwYXNz" not in once
+    assert "tokSecret99" not in once
+    assert "secret-key-999" not in once
+    assert "mySecretValue" not in once
+    assert "abdelrahman" not in once
+    assert "C:/Users/[REDACTED-USER]/logs/run.log" in once
+    assert "C:/Users/Public/ok.log" in once
+    assert "C:/Users/All Users/cfg.ini" in once
+
+
+def test_redact_text_proxy_auth_quoted_kv_prose_safe_and_shared_ssrf_guard() -> None:
+    sample = (
+        'Proxy-Authorization: Basic dXNlcjpwYXNz '
+        'Authorization: rawtok444 '
+        '--password=flagSecret password="qSec!" "client_secret": "sec_12345" '
+        'x-goog-api-key: goog_9988 ghs_serviceToken1234 github_pat_1234567890abcd '
+        'Basic docs explain Token bucket limits'
+    )
+    once = redact_text(sample)
+    twice = redact_text(once)
+    assert once == twice
+    assert "Proxy-Authorization: Basic [REDACTED-TOKEN]" in once
+    assert "dXNlcjpwYXNz" not in once
+    assert "Authorization: [REDACTED-TOKEN]" in once
+    assert "rawtok444" not in once
+    assert "flagSecret" not in once
+    assert 'password="[REDACTED-SECRET]"' in once
+    assert "qSec!" not in once
+    assert '"client_secret": "[REDACTED-SECRET]"' in once
+    assert "sec_12345" not in once
+    assert "goog_9988" not in once
+    assert "ghs_serviceToken1234" not in once
+    assert "github_pat_1234567890abcd" not in once
+    assert "Basic docs explain Token bucket limits" in once
+
+

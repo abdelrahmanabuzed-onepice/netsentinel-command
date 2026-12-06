@@ -8,12 +8,68 @@ import os
 import socket
 import ssl
 import tempfile
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from netsentinel.config import DEFAULT_TLS_TIMEOUT
-from netsentinel.privacy import redact_ip, redact_text
+from netsentinel.privacy import redact_ip, redact_text, validate_ssrf_target
 
 _CERT_DATE_FMT = "%b %d %H:%M:%S %Y %Z"
+_DEPRECATED_TLS_PROTOCOLS = {"sslv2", "sslv3", "tlsv1", "tlsv1.0", "tlsv1.1"}
+_WEAK_CIPHER_TOKENS = ("rc4", "3des", "des-cbc", "md5", "null", "export", "anon")
+_TLS_INTERCEPTION_SIGNATURES: tuple[tuple[str, str], ...] = (
+    ("avast web/mail shield", "Avast Web/Mail Shield"),
+    ("avast antivirus", "Avast Web/Mail Shield"),
+    ("avg web/mail shield", "AVG Web/Mail Shield"),
+    ("kaspersky", "Kaspersky Anti-Virus Personal Root"),
+    ("bitdefender", "Bitdefender SSL Scan"),
+    ("eset ssl", "ESET SSL Filter"),
+    ("zscaler", "Zscaler Inspection Proxy"),
+    ("netskope", "Netskope Proxy"),
+    ("fortinet", "Fortinet SSL Inspection"),
+    ("blue coat", "Blue Coat ProxySG"),
+    ("sophos", "Sophos SSL CA"),
+    ("do_not_trust_fiddlerroot", "Fiddler Root Proxy"),
+)
+
+
+def detect_tls_interception(
+    issuer: Mapping[str, Any],
+    *,
+    allow_loopback: bool = False,
+) -> Optional[str]:
+    """Identify local antivirus web shields or corporate SSL inspection proxies from cert issuer fields."""
+    if not isinstance(issuer, Mapping):
+        return None
+    parts = [
+        str(issuer.get(k) or "")
+        for k in ("organizationName", "commonName", "organizationalUnitName")
+    ]
+    joined = " ".join(parts).strip().lower()
+    if not joined:
+        return None
+    for needle, label in _TLS_INTERCEPTION_SIGNATURES:
+        if needle in joined:
+            return redact_text(label, allow_loopback=allow_loopback)
+    return None
+
+
+def classify_tls_weaknesses(
+    protocol: str,
+    cipher_suite: str,
+    cipher_bits: Optional[int],
+) -> list[str]:
+    """Identify deprecated TLS versions or weak cipher suites."""
+    warnings: list[str] = []
+    proto_norm = (protocol or "").strip().lower()
+    if proto_norm in _DEPRECATED_TLS_PROTOCOLS:
+        warnings.append(f"Deprecated TLS protocol negotiated: {protocol}")
+
+    cipher_norm = (cipher_suite or "").strip().lower()
+    if any(tok in cipher_norm for tok in _WEAK_CIPHER_TOKENS):
+        warnings.append(f"Weak cipher suite negotiated: {cipher_suite}")
+    if isinstance(cipher_bits, int) and cipher_bits < 128:
+        warnings.append(f"Short symmetric key length: {cipher_bits} bits (< 128)")
+    return warnings
 
 
 def _flatten_rdn(rdn_seq: Any) -> dict[str, str]:
@@ -194,14 +250,8 @@ def inspect_tls(
     allow_loopback: bool = False,
 ) -> dict[str, Any]:
     """Connect over TLS and inspect certificate metadata, SANs, and expiry."""
-    clean_host = host.strip()
-    if not clean_host:
-        raise ValueError("Target host cannot be empty.")
-    connect_host = (
-        clean_host[1:-1]
-        if clean_host.startswith("[") and clean_host.endswith("]")
-        else clean_host
-    )
+    clean_host = (host or "").strip()
+    connect_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
     if not (1 <= port <= 65535):
         raise ValueError(f"Port must be between 1 and 65535, got {port}")
     if timeout <= 0:
@@ -279,6 +329,9 @@ def inspect_tls(
             "sha256_fingerprint": "",
             "verification_error": verification_error,
             "error": connection_error or verification_error,
+            "tls_warnings": [],
+            "tls_interception_detected": False,
+            "tls_interception_vendor": None,
             **parse_peer_cert({}, allow_loopback=allow_loopback),
         }
 
@@ -286,6 +339,23 @@ def inspect_tls(
         handshake["peer_cert"],
         allow_loopback=allow_loopback,
     )
+    tls_warnings = classify_tls_weaknesses(
+        handshake["protocol"],
+        handshake["cipher_suite"],
+        handshake["cipher_bits"],
+    )
+    interception_vendor = detect_tls_interception(
+        parsed.get("issuer") or {},
+        allow_loopback=allow_loopback,
+    )
+    if interception_vendor:
+        tls_warnings.append(
+            f"TLS inspection proxy detected ({interception_vendor}); certificate chain may be locally re-signed rather than origin."
+        )
+    if parsed.get("is_expired") is True:
+        tls_warnings.append("Certificate has expired.")
+    elif parsed.get("expiring_soon") is True:
+        tls_warnings.append(f"Certificate expires soon ({parsed.get('days_remaining')} day(s) remaining).")
     return {
         "target": redact_text(clean_host, allow_loopback=allow_loopback),
         "port": port,
@@ -297,5 +367,8 @@ def inspect_tls(
         "sha256_fingerprint": handshake["sha256_fingerprint"],
         "verification_error": verification_error,
         "error": None,
+        "tls_warnings": tls_warnings,
+        "tls_interception_detected": interception_vendor is not None,
+        "tls_interception_vendor": interception_vendor,
         **parsed,
     }

@@ -46,3 +46,13 @@ data/
 .idea/
 .DS_Store
 Thumbs.db
+# Build, graphify, and test caches
+graphify-out/
+installer_output/
+
+# Internal agent, local DB/env, and graphify artifacts
+AGENT.md
+UPDATES_LOG_AR.md
+.env
+*.env
+*.log

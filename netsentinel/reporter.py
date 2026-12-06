@@ -120,18 +120,27 @@ def export_html_report(
     lat_sec = norm["latency"]
     lat_avg = lat_sec.get("avg_ms")
     lat_jitter = lat_sec.get("jitter_ms")
-    latency_summary = (
-        f"{lat_avg} / {lat_jitter} ms" if lat_avg is not None else "N/A"
-    )
+    lat_stability = lat_sec.get("stability") or {}
+    lat_grade = lat_stability.get("grade")
+    if lat_avg is not None:
+        latency_summary = f"{lat_avg} / {lat_jitter} ms" + (
+            f" ({lat_grade})" if lat_grade else ""
+        )
+    else:
+        latency_summary = f"N/A ({lat_grade})" if lat_grade else "N/A"
 
     dns_sec = norm["dns"]
     spf_sec = dns_sec.get("spf") or {}
     dmarc_sec = dns_sec.get("dmarc") or {}
+    bimi_sec = dns_sec.get("bimi") or {}
     dns_findings_items = []
     for f in spf_sec.get("findings") or []:
         dns_findings_items.append(finding_tpl.safe_substitute(TEXT=_esc(f"SPF: {f}")))
     for f in dmarc_sec.get("findings") or []:
         dns_findings_items.append(finding_tpl.safe_substitute(TEXT=_esc(f"DMARC: {f}")))
+    if bimi_sec.get("present"):
+        for f in bimi_sec.get("findings") or []:
+            dns_findings_items.append(finding_tpl.safe_substitute(TEXT=_esc(f"BIMI: {f}")))
     if not dns_findings_items:
         dns_findings_items.append(
             finding_tpl.safe_substitute(TEXT="No DNS/SPF/DMARC audit data included.")
@@ -203,6 +212,11 @@ def export_html_report(
         LAT_MAX=_esc(lat_sec.get("max_ms", "-")),
         LAT_P95=_esc(lat_sec.get("p95_ms", "-")),
         LAT_JITTER=_esc(lat_jitter, "-"),
+        LAT_STABILITY=_esc(
+            f"{lat_grade} ({lat_stability.get('score', '-')}/100)"
+            if lat_grade
+            else "N/A"
+        ),
         MAIL_SCORE=_esc(dns_sec.get("mail_security_score", "-")),
         SPF_STATUS=_esc(spf_sec.get("status", "N/A")),
         SPF_ALL=_esc(spf_sec.get("all_mechanism") or "none"),
@@ -256,14 +270,22 @@ def export_markdown_report(
 
     lat_sec = norm["latency"]
     if lat_sec:
+        lat_stability = lat_sec.get("stability") or {}
+        lat_stab_line = (
+            f"- **Stability Index:** {lat_stability.get('grade', 'N/A')} ({lat_stability.get('score', '-')}/100)"
+            if lat_stability
+            else None
+        )
         lines.extend([
             "## TCP Latency & Jitter",
             "",
             f"- **Sent / Received:** {lat_sec.get('sent', 0)} / {lat_sec.get('received', 0)} (Loss: {lat_sec.get('loss_pct', '-')}%)",
             f"- **Min / Avg / P95 / Max (ms):** {lat_sec.get('min_ms', '-')} / {lat_sec.get('avg_ms', '-')} / {lat_sec.get('p95_ms', '-')} / {lat_sec.get('max_ms', '-')}",
             f"- **Jitter (ms):** {lat_sec.get('jitter_ms', '-')}",
-            "",
         ])
+        if lat_stab_line:
+            lines.append(lat_stab_line)
+        lines.append("")
 
     dns_sec = norm["dns"]
     if dns_sec:
@@ -286,8 +308,14 @@ def export_markdown_report(
             f"- **Connected / Verified:** {tls_sec.get('connected', False)} / {tls_sec.get('verified', False)}",
             f"- **Protocol / Cipher:** `{tls_sec.get('protocol', '-')}` / `{tls_sec.get('cipher_suite', '-')}`",
             f"- **Days Remaining:** {tls_sec.get('days_remaining', '-')}",
-            "",
         ])
+        if tls_sec.get("tls_interception_detected"):
+            lines.append(
+                f"- **TLS Proxy Interception:** `{tls_sec.get('tls_interception_vendor') or 'Detected'}`"
+            )
+        for warning in tls_sec.get("tls_warnings") or []:
+            lines.append(f"- **TLS Warning:** {warning}")
+        lines.append("")
 
     http_sec = norm["http"]
     if http_sec:
@@ -299,3 +327,138 @@ def export_markdown_report(
         ])
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def export_sarif_report(
+    report: Mapping[str, Any],
+    *,
+    allow_loopback: bool = False,
+) -> str:
+    """Export sanitized diagnostic findings in SARIF v2.1.0 format."""
+    sanitized = sanitize_data(dict(report), allow_loopback=allow_loopback)
+    norm = _normalize_report_sections(sanitized)
+    target = norm["target"]
+
+    rules: list[dict[str, Any]] = []
+    seen_rules: set[str] = set()
+    results: list[dict[str, Any]] = []
+
+    def _add_result(rule_id: str, title: str, message: str, level: str) -> None:
+        if rule_id not in seen_rules:
+            seen_rules.add(rule_id)
+            rules.append(
+                {
+                    "id": rule_id,
+                    "name": title,
+                    "shortDescription": {"text": title},
+                    "defaultConfiguration": {"level": level},
+                }
+            )
+        results.append(
+            {
+                "ruleId": rule_id,
+                "level": level,
+                "message": {"text": message},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": target},
+                        }
+                    }
+                ],
+            }
+        )
+
+    http_sec = norm["http"]
+    for chk in http_sec.get("checks") or []:
+        st = str(chk.get("status", "")).lower()
+        if st in ("fail", "warn"):
+            hdr = str(chk.get("header", "HTTP-Header"))
+            _add_result(
+                f"http_{hdr.lower().replace('-', '_')}",
+                f"HTTP Security Header Issue: {hdr}",
+                str(chk.get("note") or f"{hdr} check returned {st}"),
+                "warning" if st == "warn" else "error",
+            )
+    for adv in http_sec.get("advisories") or []:
+        hdr = str(adv.get("header", "HTTP-Advisory"))
+        sev = str(adv.get("severity", "LOW")).upper()
+        _add_result(
+            f"http_advisory_{hdr.lower().replace('-', '_')}",
+            f"HTTP Hardening Advisory: {hdr}",
+            str(adv.get("note") or hdr),
+            "warning" if sev == "MEDIUM" else "note",
+        )
+
+    tls_sec = norm["tls"]
+    if tls_sec and tls_sec.get("connected"):
+        if not tls_sec.get("verified", True):
+            err_detail = tls_sec.get("verification_error") or tls_sec.get("error") or "certificate not trusted"
+            _add_result(
+                "tls_unverified_certificate",
+                "Untrusted or Unverified TLS Certificate",
+                f"TLS verification failed for {target}: {err_detail}.",
+                "error",
+            )
+        if tls_sec.get("tls_interception_detected"):
+            vendor = tls_sec.get("tls_interception_vendor") or "local SSL inspection proxy"
+            _add_result(
+                "tls_inspection_proxy",
+                "TLS Inspection Proxy Detected",
+                f"Certificate issuer matches {vendor}; traffic may be locally re-signed.",
+                "warning",
+            )
+        for idx, warning in enumerate(tls_sec.get("tls_warnings") or [], start=1):
+            if "inspection proxy" in str(warning).lower():
+                continue
+            _add_result(
+                f"tls_weakness_{idx}",
+                "TLS Protocol or Cipher Warning",
+                str(warning),
+                "warning",
+            )
+        days_left = tls_sec.get("days_remaining")
+        if isinstance(days_left, (int, float)) and days_left <= 14:
+            _add_result(
+                "tls_expiring_certificate",
+                "TLS Certificate Near Expiry or Expired",
+                f"TLS certificate has {days_left} days remaining.",
+                "error" if days_left <= 0 else "warning",
+            )
+
+    dns_sec = norm["dns"]
+    if dns_sec:
+        spf = dns_sec.get("spf") or {}
+        if str(spf.get("status", "")).lower() in ("missing", "weak"):
+            _add_result(
+                "dns_spf_posture",
+                "Weak or Missing SPF Record",
+                "; ".join(str(x) for x in (spf.get("findings") or ["SPF posture weak or absent"])),
+                "warning",
+            )
+        dmarc = dns_sec.get("dmarc") or {}
+        if str(dmarc.get("policy", "")).lower() in ("none", "missing", ""):
+            _add_result(
+                "dns_dmarc_posture",
+                "Unenforced or Missing DMARC Policy",
+                "; ".join(str(x) for x in (dmarc.get("findings") or ["DMARC policy is missing or set to p=none"])),
+                "warning",
+            )
+
+    sarif_doc = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "NetSentinel Command",
+                        "rules": rules,
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(sarif_doc, indent=2, ensure_ascii=False)
+

@@ -5,7 +5,7 @@ from __future__ import annotations
 import socket
 import threading
 import time
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from netsentinel.config import (
     DEFAULT_LATENCY_COUNT,
@@ -14,6 +14,73 @@ from netsentinel.config import (
 )
 from netsentinel.privacy import redact_ip, redact_text
 from netsentinel.scanner import resolve_host_ip
+
+
+def compute_stability_index(
+    loss_pct: float,
+    jitter_ms: Optional[float],
+    avg_ms: Optional[float],
+    received: int = 1,
+) -> dict[str, Any]:
+    """Compute a 0-100 connection stability score and grade from loss, jitter, and RTT."""
+    if received <= 0 or loss_pct >= 100.0 or avg_ms is None:
+        return {
+            "score": 0,
+            "grade": "OFFLINE",
+            "summary": "100% packet loss (target unreachable)",
+        }
+
+    loss_val = max(0.0, float(loss_pct))
+    jitter_val = max(0.0, float(jitter_ms or 0.0))
+    avg_val = max(0.0, float(avg_ms))
+
+    loss_penalty = loss_val * 1.5
+    jitter_penalty = min(30.0, max(0.0, jitter_val - 5.0) * 0.6)
+    latency_penalty = min(20.0, max(0.0, avg_val - 100.0) * 0.05)
+
+    score = max(0, min(100, int(round(100.0 - loss_penalty - jitter_penalty - latency_penalty))))
+
+    if loss_val >= 25.0 or score < 60:
+        grade = "UNSTABLE"
+    elif loss_val > 0.0 or score < 85:
+        grade = "DEGRADED"
+    else:
+        grade = "STABLE"
+
+    summary = (
+        f"{grade} ({score}/100) - {loss_val:g}% loss, "
+        f"avg {round(avg_val, 2)} ms, jitter {round(jitter_val, 2)} ms"
+    )
+    return {
+        "score": score,
+        "grade": grade,
+        "summary": summary,
+    }
+
+
+def format_stability_summary(report: Mapping[str, Any]) -> str:
+    """Render a compact redaction-safe single-line latency and stability banner for CLI."""
+    stability = report.get("stability")
+    if not isinstance(stability, Mapping):
+        stability = compute_stability_index(
+            loss_pct=float(report.get("loss_pct", 100.0)),
+            jitter_ms=report.get("jitter_ms"),
+            avg_ms=report.get("avg_ms"),
+            received=int(report.get("received", 0)),
+        )
+    target = redact_text(str(report.get("target", "-")))
+    port = report.get("port", "-")
+    sent = report.get("sent", 0)
+    received = report.get("received", 0)
+    avg_ms = report.get("avg_ms")
+    jitter_ms = report.get("jitter_ms")
+    avg_txt = f"{avg_ms} ms" if avg_ms is not None else "N/A"
+    jitter_txt = f"{jitter_ms} ms" if jitter_ms is not None else "N/A"
+    return (
+        f"[{stability.get('grade', 'OFFLINE')} {stability.get('score', 0)}/100] "
+        f"{target}:{port} | Recv: {received}/{sent} (Loss: {report.get('loss_pct', 100.0)}%) | "
+        f"Avg: {avg_txt} | Jitter: {jitter_txt}"
+    )
 
 
 def compute_latency_stats(samples_ms: Sequence[float]) -> dict[str, Optional[float]]:
@@ -136,6 +203,12 @@ def probe_tcp_latency(
     received = len(samples_ms)
     loss_pct = round(((sent - received) / sent) * 100.0, 2) if sent > 0 else 100.0
     stats = compute_latency_stats(samples_ms)
+    stability = compute_stability_index(
+        loss_pct=loss_pct,
+        jitter_ms=stats["jitter_ms"],
+        avg_ms=stats["avg_ms"],
+        received=received,
+    )
 
     return {
         "target": redact_text(clean_host, allow_loopback=allow_loopback),
@@ -146,5 +219,6 @@ def probe_tcp_latency(
         "loss_pct": loss_pct,
         "error": resolve_error,
         **stats,
+        "stability": stability,
         "probes": probe_records,
     }

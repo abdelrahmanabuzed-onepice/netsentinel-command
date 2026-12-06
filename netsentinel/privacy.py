@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 from typing import Any
 
 from netsentinel.config import REDACTED_IP_TOKEN
@@ -33,7 +34,33 @@ _IPV6_RE = re.compile(
 )
 
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s]+)@"
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s]+)@"
+)
+_API_TOKEN_RE = re.compile(
+    r"\b(?:sk-proj-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|"
+    r"gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|nvapi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|"
+    r"gsk_[A-Za-z0-9_-]{16,}|pplx-[A-Za-z0-9_-]{16,}|csk-[A-Za-z0-9_-]{12,}|"
+    r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{10,}\.[A-Za-z0-9._-]{10,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)"
+    r"("
+    r"(?:Proxy-)?Authorization[\"']?\s*:\s*[\"']?(?:(?:Bearer|Basic|Token)\s+)?"
+    r"|"
+    r"\bBearer\s+"
+    r"|"
+    r"\b(?:Basic|Token)\s+(?=(?-i:[A-Za-z0-9\-._~+/=]*(?:[\d_\-~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r")"
+    r"(?!(?:Bearer|Basic|Token)\s+\[REDACTED\b|\[REDACTED\b)"
+    r"([A-Za-z0-9\-._~+/=]{4,})"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)((?:--|\b)(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|password|passwd|pwd|secret|client_secret))"
+    r"([\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s\"'&,;]+)"
+)
+_WIN_USER_PATH_RE = re.compile(
+    r"(?i)([A-Z]:[\\/]+Users[\\/]+)(?!\[REDACTED-USER\])(?!(?:Public|Default(?:\s+User)?|All Users)(?:[\\/]|$))([^\\/\r\n\"']+)"
 )
 
 
@@ -106,10 +133,14 @@ def redact_ip(
 
 
 def scrub_credentials(text: str) -> str:
-    """Scrub URL userinfo (scheme://user:pass@host) from log/error text."""
+    """Scrub URL userinfo, auth headers, KV secrets, API tokens, and Windows user profiles idempotently."""
     if not text:
         return text
-    return _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED-TOKEN]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED-SECRET]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    return _API_TOKEN_RE.sub("[REDACTED-API-KEY]", cleaned)
 
 
 def redact_text(
@@ -194,3 +225,59 @@ def sanitize_data(
             for k, v in obj.items()
         }
     return obj
+
+
+_SSRF_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data", "metadata"})
+_SSRF_METADATA_IPS = frozenset({"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254"})
+
+
+def _check_resolved_ip_ssrf(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> None:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if str(addr) in _SSRF_METADATA_IPS or addr.is_link_local:
+        raise ValueError(f"Refusing link-local/cloud metadata target IP: {redact_ip(str(addr))}")
+    if addr.is_unspecified:
+        raise ValueError("Refusing unspecified wildcard target IP.")
+    if addr.is_loopback and not allow_loopback:
+        raise ValueError("Loopback IP blocked unless allow_loopback=True.")
+
+
+def validate_ssrf_target(host: str, *, allow_loopback: bool = False) -> str:
+    """Block CRLF/NUL injection, cloud IMDS hosts/IPs, unspecified IPs, loopback when disallowed, and DNS rebinding."""
+    if any(ch in host for ch in ("\r", "\n", "\x00")) or "%0d" in host.lower() or "%0a" in host.lower() or "%00" in host.lower():
+        raise ValueError("Target host contains forbidden control characters (CRLF/NUL).")
+    cleaned = (host or "").strip()
+    if not cleaned:
+        raise ValueError("Target host cannot be empty.")
+    unbracketed = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    low = unbracketed.rstrip(".").lower()
+    if not low:
+        raise ValueError("Target host cannot be empty.")
+    if low in _SSRF_METADATA_HOSTS or low.endswith(".internal"):
+        raise ValueError(f"Refusing SSRF/metadata target host: {low!r}")
+    if not allow_loopback and (low == "localhost" or low.endswith(".localhost")):
+        raise ValueError("Loopback host 'localhost' blocked unless allow_loopback=True.")
+
+    ip_literal = low.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(ip_literal)
+        _check_resolved_ip_ssrf(addr, allow_loopback=allow_loopback)
+        return unbracketed
+    except ValueError as exc:
+        if "Refusing" in str(exc) or "blocked" in str(exc):
+            raise
+
+    if low != "localhost":
+        try:
+            infos = socket.getaddrinfo(unbracketed, None, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            raw_addr = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved = ipaddress.ip_address(raw_addr)
+            except ValueError:
+                continue
+            _check_resolved_ip_ssrf(resolved, allow_loopback=allow_loopback)
+    return unbracketed
+

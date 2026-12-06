@@ -42,6 +42,7 @@ def live_hud_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
         host="127.0.0.1",
         port=port,
         log_level="warning",
+        ws="none",
     )
     server = uvicorn.Server(config)
 
@@ -180,6 +181,12 @@ def test_obsidian_hud_e2e_tabs_full_sweep_history_and_report(
         )
         lat_output = page.locator("#diagnostic-output").text_content() or ""
         assert '"received": 3' in lat_output
+        assert '"stability"' in lat_output
+        assert page.locator("#diagnostic-output").get_attribute("aria-live") == "polite"
+        assert page.locator(".kpi-strip").get_attribute("aria-live") == "polite"
+        kpi_score_lat = page.locator("#kpi-score").text_content() or ""
+        assert "/100)" in kpi_score_lat
+        assert "STABLE" in kpi_score_lat or "DEGRADED" in kpi_score_lat
 
         # 3. DNS/SPF tab
         page.locator('button.tab-btn[data-mode="dns"]').click()

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from netsentinel.latency import compute_latency_stats, probe_tcp_latency
+from netsentinel.latency import (
+    compute_latency_stats,
+    compute_stability_index,
+    format_stability_summary,
+    probe_tcp_latency,
+)
 
 
 def test_compute_latency_stats_math() -> None:
@@ -47,6 +52,8 @@ def test_probe_tcp_latency_loopback_success(tcp_banner_server) -> None:
     assert report["min_ms"] is not None
     assert report["max_ms"] >= report["min_ms"]
     assert report["jitter_ms"] >= 0.0
+    assert report["stability"]["grade"] in ("STABLE", "DEGRADED")
+    assert report["stability"]["score"] > 0
 
 
 def test_probe_tcp_latency_closed_port_loss(closed_loopback_port: int) -> None:
@@ -62,6 +69,8 @@ def test_probe_tcp_latency_closed_port_loss(closed_loopback_port: int) -> None:
     assert report["received"] == 0
     assert report["loss_pct"] == 100.0
     assert report["avg_ms"] is None
+    assert report["stability"]["grade"] == "OFFLINE"
+    assert report["stability"]["score"] == 0
 
 
 def test_probe_tcp_latency_validation() -> None:
@@ -111,3 +120,37 @@ def test_probe_tcp_latency_ipv6_loopback() -> None:
             t.join(timeout=2.0)
     finally:
         srv.close()
+
+
+def test_compute_stability_index_and_summary() -> None:
+    stable = compute_stability_index(loss_pct=0.0, jitter_ms=1.2, avg_ms=12.0, received=5)
+    assert stable["grade"] == "STABLE"
+    assert stable["score"] == 100
+
+    degraded = compute_stability_index(loss_pct=10.0, jitter_ms=15.0, avg_ms=140.0, received=9)
+    assert degraded["grade"] == "DEGRADED"
+    assert 60 <= degraded["score"] < 85
+
+    unstable = compute_stability_index(loss_pct=40.0, jitter_ms=50.0, avg_ms=400.0, received=3)
+    assert unstable["grade"] == "UNSTABLE"
+    assert unstable["score"] < 60
+
+    offline = compute_stability_index(loss_pct=100.0, jitter_ms=None, avg_ms=None, received=0)
+    assert offline["grade"] == "OFFLINE"
+    assert offline["score"] == 0
+
+    line = format_stability_summary(
+        {
+            "target": "203.0.113.5",
+            "port": 443,
+            "sent": 5,
+            "received": 5,
+            "loss_pct": 0.0,
+            "avg_ms": 12.0,
+            "jitter_ms": 1.2,
+            "stability": stable,
+        }
+    )
+    assert "[STABLE 100/100]" in line
+    assert "203.0.113.5" not in line
+    assert "[REDACTED-IP]:443" in line

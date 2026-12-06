@@ -53,6 +53,24 @@ def test_cli_ports_latency_sweep_and_history(
     assert rc_lat == 0
     lat_payload = json.loads(capsys.readouterr().out)
     assert lat_payload["received"] == 2
+    assert lat_payload["stability"]["grade"] in ("STABLE", "DEGRADED")
+
+    rc_lat_summary = main(
+        [
+            "latency",
+            host,
+            "--port",
+            str(tcp_port),
+            "--count",
+            "2",
+            "--allow-loopback",
+            "--no-save",
+        ]
+    )
+    assert rc_lat_summary == 0
+    summary_out = capsys.readouterr().out
+    assert "[STABLE" in summary_out or "[DEGRADED" in summary_out
+    assert f":{tcp_port}" in summary_out
 
     rc_sweep = main(
         [

@@ -5,7 +5,10 @@ from __future__ import annotations
 from netsentinel.config import REDACTED_IP_TOKEN
 from netsentinel.dns_audit import (
     lookup_dns_records,
+    parse_bimi_record,
+    parse_dkim_record,
     parse_dmarc_record,
+    parse_mta_sts_record,
     parse_spf_record,
 )
 
@@ -88,3 +91,101 @@ def test_lookup_dns_records_with_mock_resolver_and_redaction() -> None:
     assert report["spf"]["status"] == "moderate"
     assert report["dmarc"]["policy"] == "quarantine"
     assert report["mail_security_score"] >= 80
+
+
+def test_parse_dkim_record_and_selector_lookup() -> None:
+    import base64
+
+    key_2048 = base64.b64encode(b"x" * 290).decode("ascii")
+    strong = parse_dkim_record(f"v=DKIM1; k=rsa; t=s; p={key_2048}", selector="google")
+    assert strong["present"] is True
+    assert strong["valid"] is True
+    assert strong["status"] == "strong"
+    assert strong["key_bits"] == 2048
+    assert strong["score"] == 100
+
+    key_1024 = base64.b64encode(b"y" * 160).decode("ascii")
+    weak = parse_dkim_record(f"v=DKIM1; k=rsa; t=y; p={key_1024}", selector="legacy")
+    assert weak["valid"] is True
+    assert weak["key_bits"] == 1024
+    assert weak["score"] < 65
+    assert any("t=y" in f for f in weak["findings"])
+
+    revoked = parse_dkim_record("v=DKIM1; k=rsa; p=", selector="old")
+    assert revoked["revoked"] is True
+    assert revoked["valid"] is False
+    assert revoked["status"] == "revoked"
+    assert revoked["score"] == 0
+
+    fake = _FakeResolver(
+        {
+            ("example.org", "TXT"): ["v=spf1 -all"],
+            ("_dmarc.example.org", "TXT"): ["v=DMARC1; p=reject; rua=mailto:sec@example.org"],
+            ("google._domainkey.example.org", "TXT"): [f"v=DKIM1; k=rsa; p={key_2048}"],
+        }
+    )
+    report = lookup_dns_records("example.org", resolver=fake, dkim_selectors=["google", "missing"])
+    assert "dkim" in report
+    assert report["dkim"]["found_count"] == 1
+    assert report["dkim"]["best_score"] == 100
+    assert report["dkim"]["results"][0]["selector"] == "google"
+    assert report["dkim"]["results"][1]["status"] == "missing"
+    assert report["mail_security_score"] == 100
+
+
+def test_caa_and_mta_sts_audit() -> None:
+    sts_ok = parse_mta_sts_record("v=STSv1; id=2026120601")
+    assert sts_ok["present"] is True
+    assert sts_ok["valid"] is True
+    assert sts_ok["id"] == "2026120601"
+
+    sts_bad = parse_mta_sts_record("v=STSv1;")
+    assert sts_bad["present"] is True
+    assert sts_bad["valid"] is False
+
+    fake = _FakeResolver(
+        {
+            ("example.org", "CAA"): ['0 issue "letsencrypt.org"'],
+            ("_mta-sts.example.org", "TXT"): ["v=STSv1; id=2026120601"],
+            ("example.org", "TXT"): ["v=spf1 -all"],
+            ("_dmarc.example.org", "TXT"): ["v=DMARC1; p=reject"],
+        }
+    )
+    report = lookup_dns_records("example.org", resolver=fake)
+    assert report["records"]["CAA"] == ['0 issue "letsencrypt.org"']
+    assert report["mta_sts"]["valid"] is True
+    assert report["mta_sts"]["id"] == "2026120601"
+
+
+def test_dmarc_strict_alignment_bimi_and_domain_crlf_guard() -> None:
+    import pytest
+
+    strict_dmarc = parse_dmarc_record(
+        "v=DMARC1; p=reject; adkim=s; aspf=s; rua=mailto:dmarc@example.org"
+    )
+    assert strict_dmarc["adkim"] == "s"
+    assert strict_dmarc["aspf"] == "s"
+    assert any("adkim=s, aspf=s" in f for f in strict_dmarc["findings"])
+
+    bimi_ok = parse_bimi_record(
+        "v=BIMI1; l=https://example.org/brand.svg; a=https://example.org/vmc.pem"
+    )
+    assert bimi_ok["present"] is True
+    assert bimi_ok["valid"] is True
+
+    bimi_insecure = parse_bimi_record("v=BIMI1; l=http://example.org/brand.svg")
+    assert bimi_insecure["valid"] is False
+
+    fake = _FakeResolver(
+        {
+            ("example.org", "TXT"): ["v=spf1 -all"],
+            ("_dmarc.example.org", "TXT"): ["v=DMARC1; p=reject; adkim=s; aspf=s"],
+            ("default._bimi.example.org", "TXT"): ["v=BIMI1; l=https://example.org/logo.svg"],
+        }
+    )
+    report = lookup_dns_records("example.org", resolver=fake)
+    assert report["bimi"]["valid"] is True
+    assert "logo.svg" in report["bimi"]["logo_url"]
+
+    with pytest.raises(ValueError, match="control characters"):
+        lookup_dns_records("example.org\r\n", resolver=fake)

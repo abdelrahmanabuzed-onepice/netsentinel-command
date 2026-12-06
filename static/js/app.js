@@ -16,7 +16,11 @@
   tabButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
       activeMode = btn.dataset.mode;
-      tabButtons.forEach((b) => b.classList.toggle("active", b === btn));
+      tabButtons.forEach((b) => {
+        const isSelected = b === btn;
+        b.classList.toggle("active", isSelected);
+        b.setAttribute("aria-selected", isSelected ? "true" : "false");
+      });
       modeForms.forEach((f) =>
         f.classList.toggle("hidden", f.dataset.mode !== activeMode)
       );
@@ -46,11 +50,35 @@
     return data;
   }
 
+  const GRADE_CLASSES = [
+    "grade-stable",
+    "grade-degraded",
+    "grade-unstable",
+    "grade-offline",
+  ];
+
   function updateResultView(mode, target, data) {
     kpiTarget.textContent = target || "-";
     kpiMode.textContent = mode.toUpperCase();
-    kpiScore.textContent =
-      data.score !== undefined && data.score !== null ? `${data.score}` : "OK";
+    kpiScore.classList.remove(...GRADE_CLASSES);
+    const stability =
+      mode === "latency" && data.result && data.result.stability
+        ? data.result.stability
+        : null;
+    if (stability && stability.grade) {
+      const avgText =
+        data.result.avg_ms !== null && data.result.avg_ms !== undefined
+          ? ` • ${data.result.avg_ms} ms`
+          : "";
+      kpiScore.textContent = `${stability.grade} (${stability.score}/100)${avgText}`;
+      const gradeClass = `grade-${String(stability.grade).toLowerCase()}`;
+      if (GRADE_CLASSES.includes(gradeClass)) {
+        kpiScore.classList.add(gradeClass);
+      }
+    } else {
+      kpiScore.textContent =
+        data.score !== undefined && data.score !== null ? `${data.score}` : "OK";
+    }
     kpiScanId.textContent = data.scan_id ? `#${data.scan_id}` : "-";
 
     if (data.scan_id) {
@@ -66,6 +94,8 @@
   function showErrorView(mode, target, err) {
     kpiTarget.textContent = target || "-";
     kpiMode.textContent = mode.toUpperCase();
+    kpiScore.classList.remove(...GRADE_CLASSES);
+    kpiScore.classList.add("grade-offline");
     kpiScore.textContent = "ERROR";
     kpiScanId.textContent = "-";
     exportBar.classList.add("hidden");

@@ -3,6 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="author" content="Abdelrahman Abouzed">
+  <meta name="description" content="NetSentinel Command Obsidian HUD: FastAPI & SQLite WAL network scanner for TCP ports, RTT jitter, DNS/SPF/DMARC/DKIM, TLS certificates, and HTTP security headers.">
+  <meta name="robots" content="noindex, nofollow">
   <title>NetSentinel Command — Obsidian Diagnostics HUD</title>
   <link rel="stylesheet" href="/static/css/obsidian.css">
 </head>
@@ -10,7 +13,7 @@
   <div class="hud-shell">
     <header class="topbar">
       <div>
-        <div class="brand-title">NetSentinel Command</div>
+        <h1 class="brand-title">NetSentinel Command</h1>
         <div class="brand-sub">Obsidian &amp; Gold Network &amp; Protocol Diagnostics Command Center</div>
       </div>
       <div class="status-pill">
@@ -23,13 +26,13 @@
       <aside>
         <section class="panel panel-gold">
           <h2 class="panel-title">Diagnostic Console</h2>
-          <div class="tab-bar">
-            <button type="button" class="tab-btn active" data-mode="ports">Ports</button>
-            <button type="button" class="tab-btn" data-mode="latency">Latency</button>
-            <button type="button" class="tab-btn" data-mode="dns">DNS/SPF</button>
-            <button type="button" class="tab-btn" data-mode="tls">TLS</button>
-            <button type="button" class="tab-btn" data-mode="http">HTTP</button>
-            <button type="button" class="tab-btn" data-mode="full">Full Sweep</button>
+          <div class="tab-bar" role="tablist" aria-label="Diagnostic Modules">
+            <button type="button" role="tab" aria-selected="true" class="tab-btn active" data-mode="ports">Ports</button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-mode="latency">Latency</button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-mode="dns">DNS/SPF</button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-mode="tls">TLS</button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-mode="http">HTTP</button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-mode="full">Full Sweep</button>
           </div>
 
           <form id="form-ports" class="mode-form" data-mode="ports">
@@ -127,7 +130,7 @@
       </aside>
 
       <main>
-        <section class="kpi-strip">
+        <section class="kpi-strip" aria-live="polite">
           <div class="kpi-box">
             <div class="kpi-label">Active Target</div>
             <div id="kpi-target" class="kpi-val mono">-</div>
@@ -154,7 +157,7 @@
               <a id="export-json-link" class="btn-secondary" href="#" target="_blank" rel="noopener noreferrer">Export JSON</a>
             </div>
           </div>
-          <pre id="diagnostic-output" class="result-output mono">Ready. Select a diagnostic probe on the left.</pre>
+          <pre id="diagnostic-output" class="result-output mono" aria-live="polite" aria-atomic="true">Ready. Select a diagnostic probe on the left.</pre>
         </section>
 
         <section class="panel">
@@ -173,7 +176,7 @@
                   <th>Export</th>
                 </tr>
               </thead>
-              <tbody id="history-body">
+              <tbody id="history-body" aria-live="polite">
                 <tr><td colspan="5" class="mono">Loading history...</td></tr>
               </tbody>
             </table>

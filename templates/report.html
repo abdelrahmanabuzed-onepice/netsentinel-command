@@ -3,6 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="author" content="Abdelrahman Abouzed">
+  <meta name="description" content="Sanitized NetSentinel Command network, TLS, DNS, and HTTP security posture diagnostic report ($TARGET).">
+  <meta name="robots" content="noindex, nofollow">
   <title>NetSentinel Command — Diagnostic Report ($TARGET)</title>
   <style>
     :root {
@@ -24,6 +27,8 @@
       color: #e2e8f0;
       font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
     }
     .container {
       max-width: 1120px;
@@ -87,6 +92,11 @@
       margin-top: 0.25rem;
       overflow-wrap: anywhere;
       word-break: break-word;
+      font-variant-numeric: tabular-nums;
+    }
+    .brand,
+    .panel h2 {
+      text-wrap: balance;
     }
     .panel {
       background: #1e293b;
@@ -126,7 +136,14 @@
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
-    .mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.85rem; overflow-wrap: anywhere; }
+    .mono { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.85rem; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    td, th { font-variant-numeric: tabular-nums; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
     .gold { color: #d4af37; font-weight: 600; }
     .muted { color: var(--text-muted); }
     .badge {
@@ -163,7 +180,7 @@
   <div class="container">
     <header class="header">
       <div>
-        <div class="brand">NetSentinel Command // Diagnostic Report</div>
+        <h1 class="brand" style="margin:0;">NetSentinel Command // Diagnostic Report</h1>
         <div class="subtitle">Target: <span class="mono">$TARGET</span> &bull; Profile: $SCAN_TYPE &bull; Generated: $GENERATED_AT</div>
       </div>
       <div>
@@ -212,7 +229,7 @@
 
     <section class="panel">
       <h2>Latency &amp; Jitter Probe</h2>
-      <p class="mono">Sent: $LAT_SENT | Received: $LAT_RECV | Loss: $LAT_LOSS% | Min: $LAT_MIN ms | Avg: $LAT_AVG ms | Max: $LAT_MAX ms | P95: $LAT_P95 ms | Jitter: $LAT_JITTER ms</p>
+      <p class="mono">Sent: $LAT_SENT | Received: $LAT_RECV | Loss: $LAT_LOSS% | Min: $LAT_MIN ms | Avg: $LAT_AVG ms | Max: $LAT_MAX ms | P95: $LAT_P95 ms | Jitter: $LAT_JITTER ms | Stability: $LAT_STABILITY</p>
     </section>
 
     <section class="panel">

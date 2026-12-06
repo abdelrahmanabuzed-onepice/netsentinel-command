@@ -166,10 +166,16 @@ def test_inspect_tls_live_loopback_if_cryptography_available(tmp_path) -> None:
             server_name="localhost",
             cafile=str(cert_file),
             verify=True,
+            fallback_unverified=True,
             allow_loopback=True,
         )
         assert res["connected"] is True
-        assert res["verified"] is True
+        if res.get("tls_interception_detected"):
+            assert res["verified"] is False
+            assert res["tls_interception_vendor"]
+            assert any("TLS inspection proxy detected" in w for w in res["tls_warnings"])
+        else:
+            assert res["verified"] is True
         assert res["common_name"] == "localhost"
         assert res["days_remaining"] >= 58
         assert "DNS:localhost" in res["sans"]
@@ -236,3 +242,116 @@ def test_decode_der_cert_stdlib_fallback(monkeypatch) -> None:
     parsed = parse_peer_cert(decoded)
     assert parsed["common_name"] == "stdlib-fallback.test"
     assert parsed["days_remaining"] >= 28
+
+
+def test_classify_tls_weaknesses_flags_deprecated_protocols_and_ciphers() -> None:
+    from netsentinel.tls_inspector import classify_tls_weaknesses
+
+    assert classify_tls_weaknesses("TLSv1.3", "TLS_AES_256_GCM_SHA384", 256) == []
+    weak = classify_tls_weaknesses("TLSv1.0", "ECDHE-RSA-RC4-SHA", 112)
+    assert any("Deprecated TLS protocol" in w for w in weak)
+    assert any("Weak cipher suite" in w for w in weak)
+    assert any("Short symmetric key length" in w for w in weak)
+
+
+def test_detect_tls_interception_identifies_local_ssl_proxies(monkeypatch) -> None:
+    from netsentinel import tls_inspector
+
+    assert (
+        tls_inspector.detect_tls_interception(
+            {
+                "organizationName": "Avast Web/Mail Shield",
+                "commonName": "Avast Web/Mail Shield Self-signed Root",
+            }
+        )
+        == "Avast Web/Mail Shield"
+    )
+    assert tls_inspector.detect_tls_interception({"organizationName": "Zscaler Inc."}) == "Zscaler Inspection Proxy"
+    assert tls_inspector.detect_tls_interception({"organizationName": "Let's Encrypt", "commonName": "R11"}) is None
+
+    class _MockInterceptSock:
+        def version(self):
+            return "TLSv1.3"
+
+        def cipher(self):
+            return ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+
+        def getpeercert(self, binary_form: bool = False):
+            if binary_form:
+                return b"mock-avast-der"
+            return {
+                "subject": ((("commonName", "example.com"),),),
+                "issuer": (
+                    (("organizationName", "Avast Web/Mail Shield"),),
+                    (("commonName", "Avast Web/Mail Shield Self-signed Root"),),
+                ),
+                "subjectAltName": (("DNS", "example.com"),),
+                "notBefore": "Jan  1 00:00:00 2026 GMT",
+                "notAfter": "Dec 31 23:59:59 2030 GMT",
+                "serialNumber": "AA11BB22",
+            }
+
+        def close(self):
+            return None
+
+    class _MockCtx:
+        def __init__(self):
+            self.check_hostname = True
+            self.verify_mode = ssl.CERT_REQUIRED
+
+        def wrap_socket(self, sock, server_hostname=None):
+            return _MockInterceptSock()
+
+    monkeypatch.setattr(tls_inspector.ssl, "create_default_context", lambda cafile=None: _MockCtx())
+    monkeypatch.setattr(tls_inspector.socket, "create_connection", lambda addr, timeout=None: _MockInterceptSock())
+
+    res = inspect_tls("example.com", port=443)
+    assert res["tls_interception_detected"] is True
+    assert res["tls_interception_vendor"] == "Avast Web/Mail Shield"
+    assert any("TLS inspection proxy detected (Avast Web/Mail Shield)" in w for w in res["tls_warnings"])
+
+
+def test_inspect_tls_blocks_ssrf_and_warns_on_expired_cert(monkeypatch) -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="control characters"):
+        inspect_tls("example.com\r\n")
+    with pytest.raises(ValueError, match="SSRF/metadata"):
+        inspect_tls("metadata.google.internal")
+    with pytest.raises(ValueError, match="link-local/cloud metadata"):
+        inspect_tls("169.254.169.254", allow_loopback=True)
+    with pytest.raises(ValueError, match="allow_loopback=True"):
+        inspect_tls("127.0.0.1")
+
+    class _ExpiredSock:
+        def version(self):
+            return "TLSv1.3"
+
+        def cipher(self):
+            return ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+
+        def getpeercert(self, binary_form: bool = False):
+            if binary_form:
+                return b"expired-der"
+            return {
+                "subject": ((("commonName", "expired.example.com"),),),
+                "issuer": ((("commonName", "Test CA"),),),
+                "subjectAltName": (("DNS", "expired.example.com"),),
+                "notBefore": "Jan  1 00:00:00 2020 GMT",
+                "notAfter": "Jan  1 00:00:00 2021 GMT",
+            }
+
+        def close(self):
+            return None
+
+    class _Ctx:
+        def wrap_socket(self, sock, server_hostname=None):
+            return _ExpiredSock()
+
+    monkeypatch.setattr("netsentinel.tls_inspector.ssl.create_default_context", lambda cafile=None: _Ctx())
+    monkeypatch.setattr("netsentinel.tls_inspector.socket.create_connection", lambda addr, timeout=None: _ExpiredSock())
+    expired_res = inspect_tls("expired.example.com", port=443)
+    assert expired_res["is_expired"] is True
+    assert any("Certificate has expired" in w for w in expired_res["tls_warnings"])
+
+

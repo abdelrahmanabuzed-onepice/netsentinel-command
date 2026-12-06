@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 from typing import Any, Mapping, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from netsentinel.config import DEFAULT_HTTP_TIMEOUT
-from netsentinel.privacy import redact_text
+from netsentinel.privacy import redact_text, validate_ssrf_target
 
 _STRONG_REFERRER_POLICIES = {
     "no-referrer",
@@ -24,6 +24,12 @@ _MODERATE_REFERRER_POLICIES = {
 }
 
 _MAX_AGE_RE = re.compile(r"max-age\s*=\s*(\d+)", re.IGNORECASE)
+_CSP_FRAME_ANCESTORS_RE = re.compile(r"(?:^|;)\s*frame-ancestors\s+([^;]+)", re.IGNORECASE)
+
+
+def _extract_csp_frame_ancestors(csp_val: str) -> str:
+    m = _CSP_FRAME_ANCESTORS_RE.search(csp_val or "")
+    return m.group(1).strip() if m else ""
 
 
 def _score_to_grade(score: int) -> str:
@@ -150,9 +156,29 @@ def grade_security_headers(
             }
         )
 
-    # 3. X-Frame-Options
+    # 3. X-Frame-Options (with CSP frame-ancestors parity)
     xfo_val = norm.get("x-frame-options", "")
-    if not xfo_val:
+    frame_ancestors = _extract_csp_frame_ancestors(csp_val)
+    if not xfo_val and frame_ancestors:
+        fa_low = frame_ancestors.lower()
+        if "*" in fa_low:
+            fa_pts, fa_status, fa_note = 5, "warn", "Permissive wildcard CSP frame-ancestors allows broad framing."
+        elif "'none'" in fa_low or fa_low.strip() == "'self'":
+            fa_pts, fa_status, fa_note = 20, "pass", f"Protected via CSP frame-ancestors ({frame_ancestors})."
+        else:
+            fa_pts, fa_status, fa_note = 16, "pass", f"Restricted via CSP frame-ancestors ({frame_ancestors})."
+        checks.append(
+            {
+                "header": "X-Frame-Options",
+                "present": True,
+                "value": redact_text(f"CSP frame-ancestors {frame_ancestors}", allow_loopback=allow_loopback),
+                "score": fa_pts,
+                "max_score": 20,
+                "status": fa_status,
+                "note": fa_note,
+            }
+        )
+    elif not xfo_val:
         checks.append(
             {
                 "header": "X-Frame-Options",
@@ -273,6 +299,64 @@ def grade_security_headers(
                 }
             )
 
+    advisories: list[dict[str, str]] = []
+    if not norm.get("permissions-policy"):
+        advisories.append(
+            {
+                "header": "Permissions-Policy",
+                "severity": "LOW",
+                "note": "Missing Permissions-Policy header to restrict browser APIs (camera, geolocation, mic).",
+            }
+        )
+    if not norm.get("cross-origin-opener-policy"):
+        advisories.append(
+            {
+                "header": "Cross-Origin-Opener-Policy",
+                "severity": "LOW",
+                "note": "Missing Cross-Origin-Opener-Policy (recommended: same-origin).",
+            }
+        )
+    set_cookie = norm.get("set-cookie", "")
+    if set_cookie:
+        low_cookie = set_cookie.lower()
+        missing_flags: list[str] = []
+        if "httponly" not in low_cookie:
+            missing_flags.append("HttpOnly")
+        if is_https and "secure" not in low_cookie:
+            missing_flags.append("Secure")
+        if "samesite" not in low_cookie:
+            missing_flags.append("SameSite")
+        if missing_flags:
+            advisories.append(
+                {
+                    "header": "Set-Cookie",
+                    "severity": "MEDIUM",
+                    "note": redact_text(
+                        f"Set-Cookie missing security attribute(s): {', '.join(missing_flags)}.",
+                        allow_loopback=allow_loopback,
+                    ),
+                }
+            )
+    acao_val = norm.get("access-control-allow-origin", "")
+    acac_val = norm.get("access-control-allow-credentials", "").lower()
+    if acao_val.strip() == "*":
+        if acac_val == "true":
+            advisories.append(
+                {
+                    "header": "Access-Control-Allow-Origin",
+                    "severity": "HIGH",
+                    "note": "Wildcard CORS origin '*' combined with Access-Control-Allow-Credentials: true.",
+                }
+            )
+        else:
+            advisories.append(
+                {
+                    "header": "Access-Control-Allow-Origin",
+                    "severity": "LOW",
+                    "note": "Permissive wildcard CORS origin '*' configured.",
+                }
+            )
+
     total_score = sum(c["score"] for c in checks)
     grade = _score_to_grade(total_score)
 
@@ -283,10 +367,19 @@ def grade_security_headers(
         "is_https": is_https,
         "checks": checks,
         "disclosures": disclosures,
+        "advisories": advisories,
     }
 
 
-def _normalize_http_url(url: str) -> str:
+def _validate_target_host(host: str, *, allow_loopback: bool = False) -> None:
+    """Block cloud IMDS/link-local SSRF targets, DNS rebinding, and loopback hosts when disallowed."""
+    validate_ssrf_target(host, allow_loopback=allow_loopback)
+
+
+def _normalize_http_url(url: str, *, allow_loopback: bool = False) -> str:
+    low_url = url.lower()
+    if any(ch in url for ch in ("\r", "\n", "\x00")) or "%0d" in low_url or "%0a" in low_url or "%00" in low_url:
+        raise ValueError("URL contains forbidden control characters (CRLF/NUL).")
     raw = url.strip()
     if not raw:
         raise ValueError("URL cannot be empty.")
@@ -295,8 +388,9 @@ def _normalize_http_url(url: str) -> str:
     parsed = urlparse(raw)
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
-    if not parsed.netloc:
+    if not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Invalid URL: {url!r}")
+    _validate_target_host(parsed.hostname, allow_loopback=allow_loopback)
     return raw
 
 
@@ -309,15 +403,21 @@ def audit_http_headers(
     allow_loopback: bool = False,
 ) -> dict[str, Any]:
     """Fetch HTTP response headers and grade security posture."""
-    normalized_url = _normalize_http_url(url)
+    normalized_url = _normalize_http_url(url, allow_loopback=allow_loopback)
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
+
+    def _check_redirect(response: httpx.Response) -> None:
+        if response.is_redirect and "location" in response.headers:
+            target = urljoin(str(response.url), response.headers["location"])
+            _normalize_http_url(target, allow_loopback=allow_loopback)
 
     try:
         with httpx.Client(
             timeout=timeout,
             follow_redirects=allow_redirects,
             verify=verify_tls,
+            event_hooks={"response": [_check_redirect]} if allow_redirects else None,
         ) as client:
             resp = client.get(normalized_url)
             final_url = str(resp.url)
@@ -335,6 +435,8 @@ def audit_http_headers(
                 "error": None,
                 **graded,
             }
+    except ValueError:
+        raise
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         return {
             "target_url": redact_text(normalized_url, allow_loopback=allow_loopback),
@@ -348,4 +450,5 @@ def audit_http_headers(
             "is_https": urlparse(normalized_url).scheme.lower() == "https",
             "checks": [],
             "disclosures": [],
+            "advisories": [],
         }
