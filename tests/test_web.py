@@ -173,3 +173,44 @@ def test_web_security_headers_and_default_ssrf_blocks(tmp_path: Path) -> None:
     ):
         resp = client.post(endpoint, json=body)
         assert resp.status_code == 400
+
+
+def test_web_sarif_export_positive_scan_id_bounds_and_scrubbed_400_details(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "cycle229.sqlite3", allow_loopback=False)
+    client = TestClient(app)
+
+    assert client.get("/api/scans/0").status_code == 422
+    assert client.delete("/api/scans/-1").status_code == 422
+    assert client.get("/api/scans/0/export?format=sarif").status_code == 422
+
+    bad_url = client.post(
+        "/api/audit/http",
+        json={"url": "ftp://alice:secretPass99@203.0.113.55/admin"},
+    )
+    assert bad_url.status_code == 400
+    assert "secretPass99" not in bad_url.text
+    assert "203.0.113.55" not in bad_url.text
+
+    scan_id = app.state.repo.save_scan(
+        scan_type="http",
+        target="203.0.113.80",
+        payload={
+            "target_url": "https://203.0.113.80",
+            "reachable": True,
+            "score": 50,
+            "grade": "D",
+            "checks": [{"header": "Content-Security-Policy", "status": "fail", "note": "Missing CSP on 203.0.113.80"}],
+        },
+        status="completed",
+        score=50.0,
+    )
+    sarif_resp = client.get(f"/api/scans/{scan_id}/export?format=sarif")
+    assert sarif_resp.status_code == 200
+    assert "application/sarif+json" in sarif_resp.headers["content-type"]
+    assert f"netsentinel-scan-{scan_id}.sarif.json" in sarif_resp.headers["content-disposition"]
+    assert "203.0.113.80" not in sarif_resp.text
+    assert "[REDACTED-IP]" in sarif_resp.text
+    sarif_obj = sarif_resp.json()
+    assert sarif_obj["version"] == "2.1.0"
+    assert len(sarif_obj["runs"][0]["results"]) >= 1
+

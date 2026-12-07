@@ -28,6 +28,12 @@ def _esc(val: Any, fallback: str = "-") -> str:
     return html.escape(str(val), quote=True)
 
 
+def _md_inline(val: Any, fallback: str = "-") -> str:
+    """Flatten newlines and sanitize Markdown table pipes and inline backticks."""
+    text = str(val if (val is not None and val != "") else fallback)
+    return text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "'")
+
+
 def export_json_report(
     report: Mapping[str, Any],
     *,
@@ -245,10 +251,10 @@ def export_markdown_report(
     sanitized = sanitize_data(dict(report), allow_loopback=allow_loopback)
     norm = _normalize_report_sections(sanitized)
     lines = [
-        f"# NetSentinel Diagnostic Report — `{norm['target']}`",
+        f"# NetSentinel Diagnostic Report — `{_md_inline(norm['target'], 'unknown')}`",
         "",
-        f"- **Scan Type:** `{norm['scan_type'].upper()}`",
-        f"- **Generated At:** `{norm['generated_at']}`",
+        f"- **Scan Type:** `{_md_inline(norm['scan_type'].upper(), 'DIAGNOSTIC')}`",
+        f"- **Generated At:** `{_md_inline(norm['generated_at'], '-')}`",
         "",
     ]
 
@@ -261,10 +267,10 @@ def export_markdown_report(
             "| ---: | --- | --- | ---: | --- |",
         ])
         for item in ports_sec.get("results") or []:
-            banner = str(item.get("banner") or "-").replace("|", "\\|").replace("\n", " ")
+            banner = _md_inline(item.get("banner"), "-")
             lines.append(
-                f"| {item.get('port', '-')} | {str(item.get('state', '')).upper()} | "
-                f"{item.get('service', '-')} | {item.get('latency_ms', '-')} | `{banner}` |"
+                f"| {item.get('port', '-')} | {_md_inline(str(item.get('state', '')).upper())} | "
+                f"{_md_inline(item.get('service'), '-')} | {item.get('latency_ms', '-')} | `{banner}` |"
             )
         lines.append("")
 
@@ -295,8 +301,8 @@ def export_markdown_report(
             "## DNS & Mail Security",
             "",
             f"- **Mail Security Score:** {dns_sec.get('mail_security_score', '-')}/100",
-            f"- **SPF:** `{spf.get('status', 'N/A')}` (`{spf.get('all_mechanism', 'none')}`)",
-            f"- **DMARC:** `{dmarc.get('policy', 'N/A')}`",
+            f"- **SPF:** `{_md_inline(spf.get('status', 'N/A'))}` (`{_md_inline(spf.get('all_mechanism', 'none'))}`)",
+            f"- **DMARC:** `{_md_inline(dmarc.get('policy', 'N/A'))}`",
             "",
         ])
 
@@ -306,15 +312,15 @@ def export_markdown_report(
             "## TLS Inspection",
             "",
             f"- **Connected / Verified:** {tls_sec.get('connected', False)} / {tls_sec.get('verified', False)}",
-            f"- **Protocol / Cipher:** `{tls_sec.get('protocol', '-')}` / `{tls_sec.get('cipher_suite', '-')}`",
+            f"- **Protocol / Cipher:** `{_md_inline(tls_sec.get('protocol', '-'))}` / `{_md_inline(tls_sec.get('cipher_suite', '-'))}`",
             f"- **Days Remaining:** {tls_sec.get('days_remaining', '-')}",
         ])
         if tls_sec.get("tls_interception_detected"):
             lines.append(
-                f"- **TLS Proxy Interception:** `{tls_sec.get('tls_interception_vendor') or 'Detected'}`"
+                f"- **TLS Proxy Interception:** `{_md_inline(tls_sec.get('tls_interception_vendor') or 'Detected')}`"
             )
         for warning in tls_sec.get("tls_warnings") or []:
-            lines.append(f"- **TLS Warning:** {warning}")
+            lines.append(f"- **TLS Warning:** {_md_inline(warning)}")
         lines.append("")
 
     http_sec = norm["http"]
@@ -344,13 +350,15 @@ def export_sarif_report(
     results: list[dict[str, Any]] = []
 
     def _add_result(rule_id: str, title: str, message: str, level: str) -> None:
+        clean_title = str(title).replace("\r", " ").replace("\n", " ")
+        clean_message = str(message).replace("\r", " ").replace("\n", " ")
         if rule_id not in seen_rules:
             seen_rules.add(rule_id)
             rules.append(
                 {
                     "id": rule_id,
-                    "name": title,
-                    "shortDescription": {"text": title},
+                    "name": clean_title,
+                    "shortDescription": {"text": clean_title},
                     "defaultConfiguration": {"level": level},
                 }
             )
@@ -358,7 +366,7 @@ def export_sarif_report(
             {
                 "ruleId": rule_id,
                 "level": level,
-                "message": {"text": message},
+                "message": {"text": clean_message},
                 "locations": [
                     {
                         "physicalLocation": {

@@ -197,3 +197,34 @@ def test_redact_linux_home_refresh_token_12char_and_suffix_ssrf() -> None:
             validate_ssrf_target(blocked, allow_loopback=True)
 
 
+def test_unspecified_ips_cli_flag_secrets_12char_tokens_semicolon_paths_and_multicast_ssrf() -> None:
+    import pytest
+    from netsentinel.privacy import validate_ssrf_target
+
+    assert classify_ip("0.0.0.0") == "unspecified"
+    assert classify_ip("::") == "unspecified"
+    assert is_public_ip("0.0.0.0") is False
+    assert is_public_ip("::") is False
+
+    raw = (
+        "bind=0.0.0.0:8080 bind6=[::]:8443 "
+        "--api-key cliSecret99 --password qSec88 "
+        "AQ.Abcdef123456 SG.Abcdef123456 hf_ab-cd_123456 "
+        r"win=C:\Users\Abdelrahman;ok nix=/home/abdelrahman;ok "
+        "Token bucket prose"
+    )
+    once = redact_text(raw)
+    assert once == redact_text(once)
+    assert "bind=0.0.0.0:8080 bind6=[::]:8443" in once
+    for leaked in ("cliSecret99", "qSec88", "AQ.Abcdef123456", "SG.Abcdef123456", "hf_ab-cd_123456", "Abdelrahman", "abdelrahman"):
+        assert leaked not in once
+    assert r"C:\Users\[REDACTED-USER];ok" in once
+    assert "/home/[REDACTED-USER];ok" in once
+    assert "Token bucket prose" in once
+
+    for blocked in ("224.0.0.1", "ff02::1", "box.lan", "1.0.0.127.in-addr.arpa", "bad.invalid"):
+        with pytest.raises(ValueError, match="Refusing"):
+            validate_ssrf_target(blocked, allow_loopback=True)
+
+
+

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -25,7 +25,13 @@ from netsentinel.config import (
 from netsentinel.dns_audit import lookup_dns_records
 from netsentinel.http_grader import audit_http_headers
 from netsentinel.latency import probe_tcp_latency
-from netsentinel.reporter import export_html_report, export_json_report, export_markdown_report
+from netsentinel.privacy import redact_text
+from netsentinel.reporter import (
+    export_html_report,
+    export_json_report,
+    export_markdown_report,
+    export_sarif_report,
+)
 from netsentinel.scanner import parse_port_spec, scan_ports
 from netsentinel.storage import ScanRepository
 from netsentinel.tls_inspector import inspect_tls
@@ -140,7 +146,7 @@ def create_app(
                 allow_loopback=allow_loopback,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
 
         scan_id = repo.save_scan(
             scan_type="ports",
@@ -162,7 +168,7 @@ def create_app(
                 allow_loopback=allow_loopback,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
 
         scan_id = repo.save_scan(
             scan_type="latency",
@@ -182,7 +188,7 @@ def create_app(
                 allow_loopback=allow_loopback,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
 
         scan_id = repo.save_scan(
             scan_type="dns",
@@ -208,7 +214,7 @@ def create_app(
                 allow_loopback=allow_loopback,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
 
         score = 100.0 if (result["connected"] and result["verified"]) else (50.0 if result["connected"] else 0.0)
         scan_id = repo.save_scan(
@@ -230,7 +236,7 @@ def create_app(
                 allow_loopback=allow_loopback,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
 
         scan_id = repo.save_scan(
             scan_type="http",
@@ -284,7 +290,7 @@ def create_app(
                     allow_loopback=allow_loopback,
                 )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
 
         score_parts = []
         if "dns" in composite:
@@ -318,14 +324,14 @@ def create_app(
         return {"count": len(scans), "scans": scans}
 
     @app.get("/api/scans/{scan_id}")
-    def api_get_scan(scan_id: int) -> dict[str, Any]:
+    def api_get_scan(scan_id: int = ApiPath(..., ge=1)) -> dict[str, Any]:
         record = repo.get_scan(scan_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Scan #{scan_id} not found.")
         return record
 
     @app.delete("/api/scans/{scan_id}")
-    def api_delete_scan(scan_id: int) -> dict[str, Any]:
+    def api_delete_scan(scan_id: int = ApiPath(..., ge=1)) -> dict[str, Any]:
         deleted = repo.delete_scan(scan_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Scan #{scan_id} not found.")
@@ -333,8 +339,8 @@ def create_app(
 
     @app.get("/api/scans/{scan_id}/export")
     def api_export_scan(
-        scan_id: int,
-        format: Literal["html", "json", "md"] = Query(default="html"),
+        scan_id: int = ApiPath(..., ge=1),
+        format: Literal["html", "json", "md", "sarif"] = Query(default="html"),
     ) -> Response:
         record = repo.get_scan(scan_id)
         if record is None:
@@ -356,6 +362,15 @@ def create_app(
                 media_type="text/markdown; charset=utf-8",
                 headers={
                     "Content-Disposition": f'attachment; filename="netsentinel-scan-{scan_id}.md"'
+                },
+            )
+        if format == "sarif":
+            sarif_doc = export_sarif_report(record, allow_loopback=allow_loopback)
+            return Response(
+                content=sarif_doc,
+                media_type="application/sarif+json; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="netsentinel-scan-{scan_id}.sarif.json"'
                 },
             )
 

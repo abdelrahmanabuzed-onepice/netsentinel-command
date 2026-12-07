@@ -151,3 +151,31 @@ def test_export_json_and_obsidian_html_report_redacts_ips_and_escapes_xss() -> N
     assert "198.51.100.25" not in err_msg
 
 
+def test_markdown_backtick_sanitization_and_sarif_single_line_messages() -> None:
+    malicious = {
+        "target": "host`inject\n# Heading",
+        "ports": {
+            "open_count": 1,
+            "results": [{"port": 22, "state": "open", "service": "ssh`v2", "latency_ms": 1.2, "banner": "SSH`2.0\nEvil"}],
+        },
+        "tls": {
+            "connected": True,
+            "verified": False,
+            "protocol": "TLS`1.0",
+            "cipher_suite": "AES`128",
+            "days_remaining": 1,
+            "tls_warnings": ["Weak `cipher`\nNewline"],
+        },
+    }
+    md = export_markdown_report(malicious, allow_loopback=True)
+    assert "\n# Heading" not in md
+    assert "`SSH`2.0" not in md
+    assert "SSH'2.0 Evil" in md
+    assert "Weak 'cipher' Newline" in md
+
+    sarif = json.loads(export_sarif_report(malicious, allow_loopback=True))
+    for res in sarif["runs"][0]["results"]:
+        assert "\n" not in res["message"]["text"]
+
+
+

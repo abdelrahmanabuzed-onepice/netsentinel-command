@@ -38,9 +38,9 @@ _URL_USERINFO_RE = re.compile(
 )
 _API_TOKEN_RE = re.compile(
     r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|"
-    r"gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|nvapi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|nvapi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9_-]{12,}|"
     r"gsk_[A-Za-z0-9_-]{12,}|pplx-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
-    r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{10,}\.[A-Za-z0-9._-]{10,}|"
+    r"AQ\.[A-Za-z0-9_-]{12,}|SG\.[A-Za-z0-9._-]{12,}(?:\.[A-Za-z0-9._-]{4,})?|"
     r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
 )
 _AUTH_HEADER_RE = re.compile(
@@ -56,14 +56,17 @@ _AUTH_HEADER_RE = re.compile(
     r"([A-Za-z0-9\-._~+/=]{4,})"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)((?:--|\b)(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|pwd|secret[_-]?key|client_secret|secret))"
-    r"([\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s\"'&,;]+)"
+    r"(?i)(--(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|pwd|secret[_-]?key|client[_-]?secret|secret)"
+    r"(?:[\"']?\s*[:=]\s*[\"']?|\s+[\"']?)"
+    r"|\b(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|pwd|secret[_-]?key|client[_-]?secret|secret)"
+    r"[\"']?\s*[:=]\s*[\"']?)"
+    r"(?!\[REDACTED\b)([^\s\"'&,;\]]+)"
 )
 _WIN_USER_PATH_RE = re.compile(
-    r"(?i)([A-Z]:[\\/]+Users[\\/]+)(?!\[REDACTED-USER\])(?!(?:Public|Default(?:\s+User)?|All Users)(?:[\\/]|$))([^\\/\r\n\"']+)"
+    r"(?i)([A-Z]:[\\/]+Users[\\/]+)(?!\[REDACTED-USER\]|<USER>)(?!(?:Public|Default(?:\s+User)?|All Users)(?:[\\/;>\"']|$))([^\\/:*?\"<>|\r\n';]+)"
 )
 _LINUX_HOME_PATH_RE = re.compile(
-    r"(/home/)(?!\[REDACTED-USER\])([^/\s\\:*?\"<>|\r\n]+)"
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|;|>|$))([^/\s\\:*?\"<>|\r\n';]+)"
 )
 
 
@@ -81,6 +84,9 @@ def classify_ip(ip_str: str) -> str:
 
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
+
+    if addr.is_unspecified:
+        return "unspecified"
 
     if addr.is_loopback:
         return "loopback"
@@ -108,7 +114,7 @@ def should_redact_ip(
 ) -> bool:
     """Determine whether an IP string must be redacted under current policy."""
     kind = classify_ip(ip_str)
-    if kind == "invalid":
+    if kind in ("invalid", "unspecified"):
         return False
     if kind == "loopback":
         return not allow_loopback
@@ -141,7 +147,7 @@ def scrub_credentials(text: str) -> str:
         return text
     cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
     cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED-TOKEN]", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED-SECRET]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     return _API_TOKEN_RE.sub("[REDACTED-API-KEY]", cleaned)
@@ -240,8 +246,8 @@ def _check_resolved_ip_ssrf(addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
         addr = addr.ipv4_mapped
     if str(addr) in _SSRF_METADATA_IPS or addr.is_link_local:
         raise ValueError(f"Refusing link-local/cloud metadata target IP: {redact_ip(str(addr))}")
-    if addr.is_unspecified:
-        raise ValueError("Refusing unspecified wildcard target IP.")
+    if addr.is_unspecified or addr.is_multicast:
+        raise ValueError("Refusing unspecified or multicast target IP.")
     if addr.is_loopback and not allow_loopback:
         raise ValueError("Loopback IP blocked unless allow_loopback=True.")
 
@@ -257,7 +263,7 @@ def validate_ssrf_target(host: str, *, allow_loopback: bool = False) -> str:
     low = unbracketed.rstrip(".").lower()
     if not low:
         raise ValueError("Target host cannot be empty.")
-    if low in _SSRF_METADATA_HOSTS or low.endswith((".internal", ".onion", ".localdomain", ".home.arpa")):
+    if low in _SSRF_METADATA_HOSTS or low.endswith((".internal", ".onion", ".localdomain", ".home.arpa", ".lan", ".arpa", ".invalid")):
         raise ValueError(f"Refusing SSRF/metadata target host: {low!r}")
     if not allow_loopback and (low == "localhost" or low.endswith(".localhost")):
         raise ValueError("Loopback host 'localhost' blocked unless allow_loopback=True.")
