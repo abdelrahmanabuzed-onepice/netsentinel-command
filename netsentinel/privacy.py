@@ -37,11 +37,11 @@ _URL_USERINFO_RE = re.compile(
     r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s]+)@"
 )
 _API_TOKEN_RE = re.compile(
-    r"\b(?:sk-proj-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|"
     r"gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|nvapi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|"
-    r"gsk_[A-Za-z0-9_-]{16,}|pplx-[A-Za-z0-9_-]{16,}|csk-[A-Za-z0-9_-]{12,}|"
+    r"gsk_[A-Za-z0-9_-]{12,}|pplx-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|"
     r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{10,}\.[A-Za-z0-9._-]{10,}|"
-    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
 )
 _AUTH_HEADER_RE = re.compile(
     r"(?i)"
@@ -56,11 +56,14 @@ _AUTH_HEADER_RE = re.compile(
     r"([A-Za-z0-9\-._~+/=]{4,})"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)((?:--|\b)(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|password|passwd|pwd|secret|client_secret))"
+    r"(?i)((?:--|\b)(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|password|passwd|pwd|secret[_-]?key|client_secret|secret))"
     r"([\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s\"'&,;]+)"
 )
 _WIN_USER_PATH_RE = re.compile(
     r"(?i)([A-Z]:[\\/]+Users[\\/]+)(?!\[REDACTED-USER\])(?!(?:Public|Default(?:\s+User)?|All Users)(?:[\\/]|$))([^\\/\r\n\"']+)"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!\[REDACTED-USER\])([^/\s\\:*?\"<>|\r\n]+)"
 )
 
 
@@ -140,6 +143,7 @@ def scrub_credentials(text: str) -> str:
     cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED-TOKEN]", cleaned)
     cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED-SECRET]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     return _API_TOKEN_RE.sub("[REDACTED-API-KEY]", cleaned)
 
 
@@ -253,7 +257,7 @@ def validate_ssrf_target(host: str, *, allow_loopback: bool = False) -> str:
     low = unbracketed.rstrip(".").lower()
     if not low:
         raise ValueError("Target host cannot be empty.")
-    if low in _SSRF_METADATA_HOSTS or low.endswith(".internal"):
+    if low in _SSRF_METADATA_HOSTS or low.endswith((".internal", ".onion", ".localdomain", ".home.arpa")):
         raise ValueError(f"Refusing SSRF/metadata target host: {low!r}")
     if not allow_loopback and (low == "localhost" or low.endswith(".localhost")):
         raise ValueError("Loopback host 'localhost' blocked unless allow_loopback=True.")

@@ -169,3 +169,31 @@ def test_redact_text_proxy_auth_quoted_kv_prose_safe_and_shared_ssrf_guard() -> 
     assert "Basic docs explain Token bucket limits" in once
 
 
+def test_redact_linux_home_refresh_token_12char_and_suffix_ssrf() -> None:
+    import pytest
+    from netsentinel.privacy import validate_ssrf_target
+
+    sample = (
+        "linux=/home/abdelrahman/.ssh/id_rsa "
+        "refresh_token=rt_val_999 secret_key=skey_val_888 "
+        "sk-live-AbCdEf123456 gsk_AbCdEf123456 pplx-AbCdEf123456 AIzaAbCdEf1234567890"
+    )
+    once = redact_text(sample)
+    assert once == redact_text(once)
+    assert "/home/[REDACTED-USER]/.ssh/id_rsa" in once
+    for leaked in (
+        "abdelrahman",
+        "rt_val_999",
+        "skey_val_888",
+        "sk-live-AbCdEf123456",
+        "gsk_AbCdEf123456",
+        "pplx-AbCdEf123456",
+        "AIzaAbCdEf1234567890",
+    ):
+        assert leaked not in once
+
+    for blocked in ("secret.onion", "printer.localdomain", "nas.home.arpa"):
+        with pytest.raises(ValueError, match="Refusing SSRF"):
+            validate_ssrf_target(blocked, allow_loopback=True)
+
+

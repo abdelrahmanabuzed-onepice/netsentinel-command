@@ -318,14 +318,15 @@ def grade_security_headers(
         )
     set_cookie = norm.get("set-cookie", "")
     if set_cookie:
-        low_cookie = set_cookie.lower()
         missing_flags: list[str] = []
-        if "httponly" not in low_cookie:
-            missing_flags.append("HttpOnly")
-        if is_https and "secure" not in low_cookie:
-            missing_flags.append("Secure")
-        if "samesite" not in low_cookie:
-            missing_flags.append("SameSite")
+        for cookie_line in (line.strip() for line in set_cookie.splitlines() if line.strip()):
+            low_cookie = cookie_line.lower()
+            if "httponly" not in low_cookie and "HttpOnly" not in missing_flags:
+                missing_flags.append("HttpOnly")
+            if is_https and "secure" not in low_cookie and "Secure" not in missing_flags:
+                missing_flags.append("Secure")
+            if "samesite" not in low_cookie and "SameSite" not in missing_flags:
+                missing_flags.append("SameSite")
         if missing_flags:
             advisories.append(
                 {
@@ -416,14 +417,19 @@ def audit_http_headers(
         with httpx.Client(
             timeout=timeout,
             follow_redirects=allow_redirects,
+            max_redirects=5,
             verify=verify_tls,
             event_hooks={"response": [_check_redirect]} if allow_redirects else None,
         ) as client:
             resp = client.get(normalized_url)
             final_url = str(resp.url)
             is_https = urlparse(final_url).scheme.lower() == "https"
+            headers_map = dict(resp.headers)
+            set_cookies = resp.headers.get_list("set-cookie")
+            if len(set_cookies) > 1:
+                headers_map["set-cookie"] = "\n".join(set_cookies)
             graded = grade_security_headers(
-                dict(resp.headers),
+                headers_map,
                 is_https=is_https,
                 allow_loopback=allow_loopback,
             )

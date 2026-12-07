@@ -12,7 +12,7 @@ from netsentinel.config import (
     DEFAULT_LATENCY_INTERVAL,
     DEFAULT_LATENCY_TIMEOUT,
 )
-from netsentinel.privacy import redact_ip, redact_text
+from netsentinel.privacy import redact_ip, redact_text, validate_ssrf_target
 from netsentinel.scanner import resolve_host_ip
 
 
@@ -138,8 +138,7 @@ def probe_tcp_latency(
     allow_loopback: bool = False,
 ) -> dict[str, Any]:
     """Measure TCP handshake RTT statistics across multiple probes."""
-    clean_host = host.strip()
-    if not clean_host:
+    if not (host or "").strip():
         raise ValueError("Target host cannot be empty.")
     if not (1 <= port <= 65535):
         raise ValueError(f"Port must be between 1 and 65535, got {port}")
@@ -147,6 +146,7 @@ def probe_tcp_latency(
         raise ValueError("Probe count must be between 1 and 100.")
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
+    clean_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
 
     resolved_ip = ""
     resolve_error: Optional[str] = None

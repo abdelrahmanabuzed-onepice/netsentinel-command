@@ -136,4 +136,33 @@ def test_ssrf_blocks_unspecified_ipv6_imds_internal_nul_and_dns_rebinding(monkey
         inspect_tls("rebind.example.org", timeout=0.5, allow_loopback=True)
 
 
+def test_audit_http_headers_inspects_all_set_cookie_headers() -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    class _MultiCookieHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Set-Cookie", "weak_sid=123; Path=/")
+            self.send_header("Set-Cookie", "strict_sid=456; Path=/; HttpOnly; Secure; SameSite=Strict")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _MultiCookieHandler)
+    t = threading.Thread(target=srv.handle_request, daemon=True)
+    t.start()
+    try:
+        res = audit_http_headers(f"http://127.0.0.1:{srv.server_address[1]}/", timeout=2.0, allow_loopback=True)
+        cookie_adv = next(a for a in res["advisories"] if a["header"] == "Set-Cookie")
+        assert "HttpOnly" in cookie_adv["note"]
+        assert "SameSite" in cookie_adv["note"]
+    finally:
+        t.join(timeout=2.0)
+        srv.server_close()
+
+
 

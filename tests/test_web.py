@@ -153,3 +153,23 @@ def test_web_api_full_sweep_and_input_validation(
     js_text = client.get("/static/js/app.js").text
     assert "tr.innerHTML" not in js_text
     assert "tdTarget.textContent" in js_text
+
+
+def test_web_security_headers_and_default_ssrf_blocks(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "strict.sqlite3", allow_loopback=False)
+    client = TestClient(app)
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert home.headers["cross-origin-opener-policy"] == "same-origin"
+    assert home.headers["cross-origin-resource-policy"] == "same-origin"
+    assert home.headers["x-permitted-cross-domain-policies"] == "none"
+
+    for endpoint, body in (
+        ("/api/scan/ports", {"host": "169.254.169.254", "ports": "80"}),
+        ("/api/scan/ports", {"host": "127.0.0.1", "ports": "80"}),
+        ("/api/scan/latency", {"host": "169.254.169.254", "port": 80, "count": 1}),
+        ("/api/scan/latency", {"host": "127.0.0.1", "port": 80, "count": 1}),
+    ):
+        resp = client.post(endpoint, json=body)
+        assert resp.status_code == 400

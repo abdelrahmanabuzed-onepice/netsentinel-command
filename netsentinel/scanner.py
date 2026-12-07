@@ -16,7 +16,7 @@ from netsentinel.config import (
     DEFAULT_PORT_TIMEOUT,
     DEFAULT_SCAN_PORTS,
 )
-from netsentinel.privacy import redact_ip, redact_text
+from netsentinel.privacy import redact_ip, redact_text, validate_ssrf_target
 
 _SERVICE_MAP: dict[int, str] = {
     21: "ftp",
@@ -129,6 +129,8 @@ def resolve_host_ip(host: str) -> str:
 
 
 def _format_http_host_header(host: str) -> str:
+    if any(ch in host for ch in ("\r", "\n", "\x00")):
+        raise ValueError("HTTP Host header value contains forbidden control characters.")
     cleaned = host.strip()
     if ":" in cleaned and not (cleaned.startswith("[") and cleaned.endswith("]")):
         return f"[{cleaned}]"
@@ -181,14 +183,9 @@ def scan_port(
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
 
-    clean_host = host.strip()
-    if not clean_host:
-        raise ValueError("Target host cannot be empty.")
-    connect_host = (
-        clean_host[1:-1]
-        if clean_host.startswith("[") and clean_host.endswith("]")
-        else clean_host
-    )
+    connect_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
+    if http_host is not None and any(ch in http_host for ch in ("\r", "\n", "\x00")):
+        raise ValueError("http_host contains forbidden control characters.")
 
     service = _guess_service(port)
     start = time.perf_counter()
@@ -261,9 +258,7 @@ def scan_ports(
     allow_loopback: bool = False,
 ) -> dict[str, Any]:
     """Concurrently scan multiple TCP ports on target host."""
-    clean_host = host.strip()
-    if not clean_host:
-        raise ValueError("Target host cannot be empty.")
+    clean_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
 
     target_ports = sorted({int(p) for p in (ports if ports is not None else DEFAULT_SCAN_PORTS)})
     if not target_ports:

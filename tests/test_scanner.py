@@ -126,3 +126,28 @@ def test_scan_ports_ipv6_loopback() -> None:
             t.join(timeout=2.0)
     finally:
         srv.close()
+
+
+def test_scanner_and_latency_enforce_ssrf_and_crlf_guards(monkeypatch) -> None:
+    import socket as _socket
+    from netsentinel.latency import probe_tcp_latency
+
+    for target in ("169.254.169.254", "[fd00:ec2::254]", "0.0.0.0", "127.0.0.1"):
+        with pytest.raises(ValueError):
+            scan_port(target, 80, allow_loopback=False)
+        with pytest.raises(ValueError):
+            scan_ports(target, [80], allow_loopback=False)
+        with pytest.raises(ValueError):
+            probe_tcp_latency(target, port=80, count=1, allow_loopback=False)
+
+    with pytest.raises(ValueError, match="control characters"):
+        scan_port("127.0.0.1", 80, allow_loopback=True, http_host="127.0.0.1\r\nX-Inj: 1")
+
+    monkeypatch.setattr(
+        "netsentinel.privacy.socket.getaddrinfo",
+        lambda host, port, *a, **kw: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))],
+    )
+    with pytest.raises(ValueError, match="link-local/cloud metadata"):
+        scan_ports("rebind.example.org", [80], allow_loopback=True)
+    with pytest.raises(ValueError, match="link-local/cloud metadata"):
+        probe_tcp_latency("rebind.example.org", port=80, count=1, allow_loopback=True)
