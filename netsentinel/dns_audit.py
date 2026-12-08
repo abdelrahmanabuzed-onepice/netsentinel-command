@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import socket
 from typing import Any, Optional, Sequence
 
 from netsentinel.config import DEFAULT_DNS_TIMEOUT
-from netsentinel.privacy import redact_ip, redact_text
+from netsentinel.privacy import classify_ip, redact_ip, redact_text, validate_positive_timeout
 
 try:
     import dns.exception
@@ -45,6 +46,8 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
             "dns_lookups": 0,
             "mechanisms": [],
             "modifiers": {},
+            "broad_cidrs": [],
+            "private_cidrs": [],
             "findings": ["No SPF record provided."],
             "raw_record": "",
         }
@@ -60,6 +63,8 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
             "dns_lookups": 0,
             "mechanisms": [],
             "modifiers": {},
+            "broad_cidrs": [],
+            "private_cidrs": [],
             "findings": ["Record does not start with 'v=spf1'."],
             "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
         }
@@ -69,6 +74,11 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
     dns_lookups = 0
     all_mech: Optional[str] = None
     findings: list[str] = []
+    has_ptr = False
+    has_wildcard_cidr = False
+    broad_cidrs: list[str] = []
+    private_cidrs: list[str] = []
+    malformed_cidrs: list[str] = []
 
     for tok in tokens[1:]:
         low = tok.lower()
@@ -88,6 +98,28 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
 
         if body == "all":
             all_mech = f"{qualifier}all"
+        elif body == "ptr" or body.startswith("ptr:"):
+            dns_lookups += 1
+            has_ptr = True
+        elif body.startswith(("ip4:", "ip6:")):
+            proto, raw_cidr = body.split(":", 1)
+            expected_ver = 4 if proto == "ip4" else 6
+            try:
+                net = ipaddress.ip_network(raw_cidr, strict=False)
+                if net.version != expected_ver:
+                    raise ValueError("IP version mismatch")
+            except ValueError:
+                malformed_cidrs.append(f"{proto}:{raw_cidr}")
+                continue
+            if qualifier in ("+", "?"):
+                label = f"{proto}:{net}"
+                if net.prefixlen == 0:
+                    has_wildcard_cidr = True
+                    broad_cidrs.append(label)
+                elif (expected_ver == 4 and net.prefixlen <= 15) or (expected_ver == 6 and net.prefixlen <= 31):
+                    broad_cidrs.append(label)
+                elif classify_ip(str(net.network_address)) in ("private", "loopback") or net.is_multicast:
+                    private_cidrs.append(label)
         elif (
             body == "a"
             or body.startswith("a:")
@@ -95,8 +127,6 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
             or body == "mx"
             or body.startswith("mx:")
             or body.startswith("mx/")
-            or body == "ptr"
-            or body.startswith("ptr:")
             or body.startswith("include:")
             or body.startswith("exists:")
         ):
@@ -139,6 +169,25 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
     else:
         score += 15
 
+    if has_ptr:
+        score = max(0, score - 5)
+        findings.append("Deprecated 'ptr' mechanism triggers fragile reverse DNS lookups (RFC 7208).")
+    if has_wildcard_cidr:
+        score = min(score, 10)
+        status = "critical"
+        findings.append("CRITICAL: Wildcard SPF CIDR (/0) authorizes arbitrary internet hosts to pass.")
+    elif broad_cidrs:
+        score = max(0, score - 20)
+        if status == "strong":
+            status = "weak"
+        findings.append("Overly broad SPF CIDR prefix authorizes excessive external IP space.")
+    if private_cidrs:
+        score = max(0, score - 5)
+        findings.append("SPF authorizes non-routable/local IP network, ineffective for public delivery.")
+    if malformed_cidrs:
+        score = max(0, score - 10)
+        findings.append("Malformed SPF 'ip4:'/'ip6:' network specification detected.")
+
     score = max(0, min(100, score))
 
     return {
@@ -150,6 +199,8 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
         "dns_lookups": dns_lookups,
         "mechanisms": [redact_text(m, allow_loopback=allow_loopback) for m in mechanisms],
         "modifiers": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in modifiers.items()},
+        "broad_cidrs": [redact_text(c, allow_loopback=allow_loopback) for c in broad_cidrs],
+        "private_cidrs": [redact_text(c, allow_loopback=allow_loopback) for c in private_cidrs],
         "findings": findings,
         "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
     }
@@ -229,9 +280,18 @@ def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str
         }
 
     pct_raw = tags.get("pct", "100")
+    pct_invalid_msg: Optional[str] = None
     try:
-        pct = max(0, min(100, int(pct_raw)))
+        raw_pct_val = int(pct_raw)
+        if raw_pct_val < 0 or raw_pct_val > 100:
+            pct_invalid_msg = (
+                f"Invalid DMARC 'pct={redact_text(pct_raw, allow_loopback=allow_loopback)}' value (expected integer 0-100)."
+            )
+        pct = max(0, min(100, raw_pct_val))
     except ValueError:
+        pct_invalid_msg = (
+            f"Invalid DMARC 'pct={redact_text(pct_raw, allow_loopback=allow_loopback)}' value (expected integer 0-100)."
+        )
         pct = 100
 
     rua = [redact_text(x.strip(), allow_loopback=allow_loopback) for x in tags.get("rua", "").split(",") if x.strip()]
@@ -263,9 +323,23 @@ def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str
     if adkim == "s" or aspf == "s":
         findings.append(f"Strict identifier alignment configured (adkim={adkim}, aspf={aspf}).")
 
-    if pct < 100:
+    if pct_invalid_msg:
+        score -= 10
+        findings.append(pct_invalid_msg)
+    if pct == 0 and policy in ("reject", "quarantine"):
+        status = "weak"
+        score = min(score, 40)
+        findings.append(
+            f"CRITICAL: 'pct=0' neutralizes 'p={policy}' enforcement (0% of mail protected)."
+        )
+    elif pct < 100:
         score = max(10, score - 15)
         findings.append(f"Partial rollout 'pct={pct}' applies policy to only {pct}% of traffic.")
+    if policy in ("reject", "quarantine") and sp == "none":
+        score = max(0, score - 15)
+        if status == "strong":
+            status = "moderate"
+        findings.append("Subdomain policy 'sp=none' leaves subdomains unprotected despite strict root policy.")
 
     score = max(0, min(100, score))
 
@@ -579,11 +653,16 @@ def lookup_dns_records(
     dkim_selectors: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
     """Query DNS (A, AAAA, MX, NS, TXT) and audit SPF, DMARC, MTA-STS, BIMI, and optional DKIM selectors."""
-    if any(ch in domain for ch in ("\r", "\n", "\x00")) or "%0d" in domain.lower() or "%0a" in domain.lower():
-        raise ValueError("Domain contains forbidden control characters (CRLF/NUL).")
-    clean_domain = domain.strip().rstrip(".").lower()
+    raw_dom = domain if isinstance(domain, str) else ""
+    low_dom = raw_dom.lower()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_dom) or any(
+        tok in low_dom for tok in ("%0d", "%0a", "%00", "%09")
+    ):
+        raise ValueError("Domain contains forbidden control characters (CRLF/NUL/TAB).")
+    clean_domain = raw_dom.strip().rstrip(".").lower()
     if not clean_domain or any(ch.isspace() for ch in clean_domain):
         raise ValueError("Domain cannot be empty or contain whitespace.")
+    timeout = validate_positive_timeout(timeout)
 
     active_resolver = resolver
     if active_resolver is None and HAS_DNSPYTHON:
@@ -741,8 +820,11 @@ def lookup_dns_records(
         "records": {
             "A": [redact_ip(ip, allow_loopback=allow_loopback) for ip in a_records],
             "AAAA": [redact_ip(ip, allow_loopback=allow_loopback) for ip in aaaa_records],
-            "MX": mx_records,
-            "NS": ns_records,
+            "MX": [
+                {"preference": m.get("preference", 0), "exchange": redact_text(str(m.get("exchange", "")), allow_loopback=allow_loopback)}
+                for m in mx_records
+            ],
+            "NS": [redact_text(str(ns), allow_loopback=allow_loopback) for ns in ns_records],
             "CAA": caa_records,
             "TXT": [redact_text(t, allow_loopback=allow_loopback) for t in txt_records],
         },

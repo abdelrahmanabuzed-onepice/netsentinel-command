@@ -16,7 +16,12 @@ from netsentinel.config import (
     DEFAULT_PORT_TIMEOUT,
     DEFAULT_SCAN_PORTS,
 )
-from netsentinel.privacy import redact_ip, redact_text, validate_ssrf_target
+from netsentinel.privacy import (
+    redact_ip,
+    redact_text,
+    validate_positive_timeout,
+    validate_ssrf_target,
+)
 
 _SERVICE_MAP: dict[int, str] = {
     21: "ftp",
@@ -57,7 +62,7 @@ class PortResult:
 
 def parse_port_spec(spec: str) -> list[int]:
     """Parse comma-separated ports and ranges (e.g. '22,80,8000-8005')."""
-    if not spec or not spec.strip():
+    if not isinstance(spec, str) or not spec.strip():
         raise ValueError("Port specification cannot be empty.")
 
     ports: set[int] = set()
@@ -129,7 +134,7 @@ def resolve_host_ip(host: str) -> str:
 
 
 def _format_http_host_header(host: str) -> str:
-    if any(ch in host for ch in ("\r", "\n", "\x00")):
+    if any(ch in host for ch in ("\r", "\n", "\x00", "\t")):
         raise ValueError("HTTP Host header value contains forbidden control characters.")
     cleaned = host.strip()
     if ":" in cleaned and not (cleaned.startswith("[") and cleaned.endswith("]")):
@@ -178,14 +183,15 @@ def scan_port(
     http_host: Optional[str] = None,
 ) -> PortResult:
     """Probe a single TCP port with explicit timeout and optional banner grab."""
-    if not (1 <= port <= 65535):
-        raise ValueError(f"Port must be between 1 and 65535, got {port}")
-    if timeout <= 0:
-        raise ValueError("Timeout must be positive.")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535, got {port!r}")
+    timeout = validate_positive_timeout(timeout)
 
     connect_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
-    if http_host is not None and any(ch in http_host for ch in ("\r", "\n", "\x00")):
-        raise ValueError("http_host contains forbidden control characters.")
+    if http_host is not None and (
+        not isinstance(http_host, str) or any(ch in http_host for ch in ("\r", "\n", "\x00", "\t"))
+    ):
+        raise ValueError("http_host contains forbidden control characters or invalid type.")
 
     service = _guess_service(port)
     start = time.perf_counter()
@@ -258,9 +264,16 @@ def scan_ports(
     allow_loopback: bool = False,
 ) -> dict[str, Any]:
     """Concurrently scan multiple TCP ports on target host."""
+    timeout = validate_positive_timeout(timeout)
     clean_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
 
-    target_ports = sorted({int(p) for p in (ports if ports is not None else DEFAULT_SCAN_PORTS)})
+    raw_ports = ports if ports is not None else DEFAULT_SCAN_PORTS
+    target_set: set[int] = set()
+    for p in raw_ports:
+        if isinstance(p, bool):
+            raise ValueError(f"Invalid port: {p!r}")
+        target_set.add(int(p))
+    target_ports = sorted(target_set)
     if not target_ports:
         raise ValueError("At least one port must be provided.")
     for p in target_ports:
@@ -274,9 +287,11 @@ def scan_ports(
     except OSError as exc:
         resolve_error = redact_text(str(exc), allow_loopback=allow_loopback)
 
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError(f"max_workers must be a positive integer, got {max_workers!r}")
     started_at = time.perf_counter()
     results: list[PortResult] = []
-    worker_count = max(1, min(int(max_workers), len(target_ports)))
+    worker_count = max(1, min(max_workers, len(target_ports)))
 
     if resolve_error is None:
         connect_target = resolved_ip or clean_host

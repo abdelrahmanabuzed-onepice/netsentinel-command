@@ -5,17 +5,20 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import os
+import re
 import socket
 import ssl
 import tempfile
 from typing import Any, Mapping, Optional
 
 from netsentinel.config import DEFAULT_TLS_TIMEOUT
-from netsentinel.privacy import redact_ip, redact_text, validate_ssrf_target
+from netsentinel.privacy import redact_ip, redact_text, validate_positive_timeout, validate_ssrf_target
 
 _CERT_DATE_FMT = "%b %d %H:%M:%S %Y %Z"
 _DEPRECATED_TLS_PROTOCOLS = {"sslv2", "sslv3", "tlsv1", "tlsv1.0", "tlsv1.1"}
-_WEAK_CIPHER_TOKENS = ("rc4", "3des", "des-cbc", "md5", "null", "export", "anon")
+_WEAK_CIPHER_RE = re.compile(
+    r"(?i)(?:^|[-_])(?:NULL|EXPORT|EXP\d*|RC[24]|3DES|DES-CBC3?|MD5|ANON|ADH|AECDH)(?:$|[-_])"
+)
 _TLS_INTERCEPTION_SIGNATURES: tuple[tuple[str, str], ...] = (
     ("avast web/mail shield", "Avast Web/Mail Shield"),
     ("avast antivirus", "Avast Web/Mail Shield"),
@@ -64,10 +67,10 @@ def classify_tls_weaknesses(
     if proto_norm in _DEPRECATED_TLS_PROTOCOLS:
         warnings.append(f"Deprecated TLS protocol negotiated: {protocol}")
 
-    cipher_norm = (cipher_suite or "").strip().lower()
-    if any(tok in cipher_norm for tok in _WEAK_CIPHER_TOKENS):
+    cipher_norm = (cipher_suite or "").strip()
+    if cipher_norm and _WEAK_CIPHER_RE.search(cipher_norm):
         warnings.append(f"Weak cipher suite negotiated: {cipher_suite}")
-    if isinstance(cipher_bits, int) and cipher_bits < 128:
+    if isinstance(cipher_bits, int) and not isinstance(cipher_bits, bool) and cipher_bits < 128:
         warnings.append(f"Short symmetric key length: {cipher_bits} bits (< 128)")
     return warnings
 
@@ -252,12 +255,16 @@ def inspect_tls(
     """Connect over TLS and inspect certificate metadata, SANs, and expiry."""
     clean_host = (host or "").strip()
     connect_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
-    if not (1 <= port <= 65535):
-        raise ValueError(f"Port must be between 1 and 65535, got {port}")
-    if timeout <= 0:
-        raise ValueError("Timeout must be positive.")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535, got {port!r}")
+    timeout = validate_positive_timeout(timeout)
 
-    sni_host = (server_name or connect_host).strip()
+    if server_name is not None and (
+        any(ord(ch) < 32 or ord(ch) == 127 for ch in server_name)
+        or any(tok in server_name.lower() for tok in ("%0d", "%0a", "%00", "%09"))
+    ):
+        raise ValueError("TLS server_name contains forbidden control characters.")
+    sni_host = (server_name or "").strip() or connect_host
 
     def _connect(do_verify: bool) -> dict[str, Any]:
         ctx = ssl.create_default_context(cafile=cafile)

@@ -165,4 +165,30 @@ def test_audit_http_headers_inspects_all_set_cookie_headers() -> None:
         srv.server_close()
 
 
+def test_cycle_513_set_cookie_attribute_boundaries_and_samesite_none() -> None:
+    # Cookie names/values containing 'httponly', 'secure', or 'samesite' must not bypass directive checks
+    spoof_names = grade_security_headers(
+        {"Set-Cookie": "my_httponly_insecure=samesite_hint; Path=/"},
+        is_https=True,
+    )
+    adv_spoof = next(a for a in spoof_names["advisories"] if a["header"] == "Set-Cookie")
+    assert "HttpOnly" in adv_spoof["note"]
+    assert "Secure" in adv_spoof["note"]
+    assert "SameSite" in adv_spoof["note"]
+
+    # SameSite=None without Secure must flag missing Secure even on HTTP
+    none_no_sec = grade_security_headers(
+        {"Set-Cookie": "sid=abc123; HttpOnly; SameSite=None"},
+        is_https=False,
+    )
+    adv_none = next(a for a in none_no_sec["advisories"] if a["header"] == "Set-Cookie")
+    assert "Secure" in adv_none["note"]
+    assert "SameSite=None requires Secure" in adv_none["note"]
+
+    # Properly hardened cookie produces no Set-Cookie advisory
+    hardened = grade_security_headers(
+        {"Set-Cookie": "sid=abc123; Path=/; HttpOnly; Secure; SameSite=Lax"},
+        is_https=True,
+    )
+    assert all(a["header"] != "Set-Cookie" for a in hardened["advisories"])
 

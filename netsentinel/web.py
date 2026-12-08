@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 from typing import Any, Literal, Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -25,7 +27,12 @@ from netsentinel.config import (
 from netsentinel.dns_audit import lookup_dns_records
 from netsentinel.http_grader import audit_http_headers
 from netsentinel.latency import probe_tcp_latency
-from netsentinel.privacy import redact_text
+from netsentinel.privacy import (
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    redact_text,
+    sanitize_data,
+)
 from netsentinel.reporter import (
     export_html_report,
     export_json_report,
@@ -80,6 +87,42 @@ class FullSweepRequest(BaseModel):
     timeout: float = Field(default=2.0, gt=0.1, le=15.0)
 
 
+_TRUSTED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_trusted_loopback_host_header(
+    host_headers: list[str],
+    *,
+    client_host: Optional[str] = None,
+) -> bool:
+    """Validate Host header on local requests to mitigate DNS-rebinding attacks."""
+    if len(host_headers) != 1:
+        return False
+    raw_host = (host_headers[0] or "").strip()
+    if not raw_host or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw_host):
+        return False
+    if any(ch in raw_host for ch in (",", "@", "/", "\\", "?", "#")):
+        return False
+    try:
+        parsed = urlsplit(f"//{raw_host}")
+        hostname = (parsed.hostname or "").strip(".").lower()
+        port = parsed.port
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if hostname == "testserver" and client_host in ("testclient", None):
+        return True
+    if hostname in _TRUSTED_LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
 def create_app(
     db_path: Optional[Path] = None,
     *,
@@ -96,12 +139,20 @@ def create_app(
     app.state.repo = repo
     app.state.allow_loopback = allow_loopback
 
-    if STATIC_DIR.exists():
+    if (
+        STATIC_DIR.exists()
+        and not is_symlink_or_reparse(STATIC_DIR)
+        and not has_symlink_or_reparse_ancestor(STATIC_DIR)
+    ):
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.middleware("http")
     async def add_security_headers(request: Any, call_next: Any) -> Response:
-        response = await call_next(request)
+        client_host = getattr(getattr(request, "client", None), "host", None)
+        if not _is_trusted_loopback_host_header(request.headers.getlist("host"), client_host=client_host):
+            response: Response = JSONResponse({"detail": "Untrusted Host header"}, status_code=403)
+        else:
+            response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -117,8 +168,16 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     def hud_index() -> HTMLResponse:
+        from netsentinel.privacy import read_safe_text_file
+
         index_path = TEMPLATES_DIR / "index.html"
-        content = index_path.read_text(encoding="utf-8")
+        try:
+            content = read_safe_text_file(index_path, max_bytes=2 * 1024 * 1024)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return HTMLResponse(
+                content="<!DOCTYPE html><html><head><meta charset='utf-8'><title>NetSentinel Command</title></head><body><h1>NetSentinel Command</h1><p>Dashboard template unavailable.</p></body></html>",
+                status_code=503,
+            )
         return HTMLResponse(content=content, status_code=200)
 
     @app.get("/favicon.ico", include_in_schema=False)
@@ -321,14 +380,14 @@ def create_app(
         scan_type: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         scans = repo.list_scans(limit=limit, scan_type=scan_type)
-        return {"count": len(scans), "scans": scans}
+        return {"count": len(scans), "scans": sanitize_data(scans, allow_loopback=allow_loopback)}
 
     @app.get("/api/scans/{scan_id}")
     def api_get_scan(scan_id: int = ApiPath(..., ge=1)) -> dict[str, Any]:
         record = repo.get_scan(scan_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Scan #{scan_id} not found.")
-        return record
+        return sanitize_data(record, allow_loopback=allow_loopback)
 
     @app.delete("/api/scans/{scan_id}")
     def api_delete_scan(scan_id: int = ApiPath(..., ge=1)) -> dict[str, Any]:

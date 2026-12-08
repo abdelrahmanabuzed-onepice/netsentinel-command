@@ -214,3 +214,19 @@ def test_web_sarif_export_positive_scan_id_bounds_and_scrubbed_400_details(tmp_p
     assert sarif_obj["version"] == "2.1.0"
     assert len(sarif_obj["runs"][0]["results"]) >= 1
 
+
+def test_web_loopback_host_header_dns_rebinding_rejected(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "cycle384.sqlite3", allow_loopback=False)
+    client = TestClient(app)
+
+    for trusted_host in ("127.0.0.1:8000", "localhost:8000", "[::1]:8000"):
+        ok_resp = client.get("/api/health", headers={"Host": trusted_host})
+        assert ok_resp.status_code == 200
+
+    for bad_host in ("evil.com:8000", "rebind.example", "127.0.0.1@evil.com", "127.0.0.1, evil.com"):
+        blocked = client.get("/api/health", headers={"Host": bad_host})
+        assert blocked.status_code == 403
+        assert blocked.json()["detail"] == "Untrusted Host header"
+        assert blocked.headers.get("X-Content-Type-Options") == "nosniff"
+
+

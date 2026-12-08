@@ -9,7 +9,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from netsentinel.config import DEFAULT_HTTP_TIMEOUT
-from netsentinel.privacy import redact_text, validate_ssrf_target
+from netsentinel.privacy import redact_text, validate_positive_timeout, validate_ssrf_target
 
 _STRONG_REFERRER_POLICIES = {
     "no-referrer",
@@ -54,6 +54,10 @@ def grade_security_headers(
 ) -> dict[str, Any]:
     """Grade the 5 core HTTP security headers and report info disclosures."""
     norm = {str(k).strip().lower(): str(v).strip() for k, v in headers.items()}
+    if hasattr(headers, "get_list"):
+        cookie_list = headers.get_list("set-cookie")  # type: ignore[attr-defined]
+        if cookie_list:
+            norm["set-cookie"] = "\n".join(str(c).strip() for c in cookie_list if str(c).strip())
     checks: list[dict[str, Any]] = []
 
     # 1. Strict-Transport-Security
@@ -319,28 +323,47 @@ def grade_security_headers(
     set_cookie = norm.get("set-cookie", "")
     if set_cookie:
         missing_flags: list[str] = []
+        samesite_none_insecure = False
         for cookie_line in (line.strip() for line in set_cookie.splitlines() if line.strip()):
-            low_cookie = cookie_line.lower()
-            if "httponly" not in low_cookie and "HttpOnly" not in missing_flags:
+            attrs: dict[str, str] = {}
+            for seg in cookie_line.split(";")[1:]:
+                token = seg.strip()
+                if not token:
+                    continue
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    attrs[k.strip().lower()] = v.strip().lower()
+                else:
+                    attrs[token.lower()] = ""
+            if "httponly" not in attrs and "HttpOnly" not in missing_flags:
                 missing_flags.append("HttpOnly")
-            if is_https and "secure" not in low_cookie and "Secure" not in missing_flags:
-                missing_flags.append("Secure")
-            if "samesite" not in low_cookie and "SameSite" not in missing_flags:
+            samesite_val = attrs.get("samesite", "")
+            needs_secure = is_https or samesite_val == "none"
+            if needs_secure and "secure" not in attrs:
+                if "Secure" not in missing_flags:
+                    missing_flags.append("Secure")
+                if samesite_val == "none":
+                    samesite_none_insecure = True
+            if samesite_val not in ("strict", "lax", "none") and "SameSite" not in missing_flags:
                 missing_flags.append("SameSite")
         if missing_flags:
+            note_msg = f"Set-Cookie missing security attribute(s): {', '.join(missing_flags)}."
+            if samesite_none_insecure:
+                note_msg += " SameSite=None requires Secure."
             advisories.append(
                 {
                     "header": "Set-Cookie",
                     "severity": "MEDIUM",
                     "note": redact_text(
-                        f"Set-Cookie missing security attribute(s): {', '.join(missing_flags)}.",
+                        note_msg,
                         allow_loopback=allow_loopback,
                     ),
                 }
             )
     acao_val = norm.get("access-control-allow-origin", "")
     acac_val = norm.get("access-control-allow-credentials", "").lower()
-    if acao_val.strip() == "*":
+    acao_clean = acao_val.strip().lower()
+    if acao_clean == "*":
         if acac_val == "true":
             advisories.append(
                 {
@@ -355,6 +378,23 @@ def grade_security_headers(
                     "header": "Access-Control-Allow-Origin",
                     "severity": "LOW",
                     "note": "Permissive wildcard CORS origin '*' configured.",
+                }
+            )
+    elif acao_clean == "null":
+        if acac_val == "true":
+            advisories.append(
+                {
+                    "header": "Access-Control-Allow-Origin",
+                    "severity": "HIGH",
+                    "note": "Untrusted 'null' CORS origin allowed with Access-Control-Allow-Credentials: true.",
+                }
+            )
+        else:
+            advisories.append(
+                {
+                    "header": "Access-Control-Allow-Origin",
+                    "severity": "LOW",
+                    "note": "Permissive 'null' CORS origin configured; avoid trusting opaque origins.",
                 }
             )
 
@@ -378,10 +418,13 @@ def _validate_target_host(host: str, *, allow_loopback: bool = False) -> None:
 
 
 def _normalize_http_url(url: str, *, allow_loopback: bool = False) -> str:
-    low_url = url.lower()
-    if any(ch in url for ch in ("\r", "\n", "\x00")) or "%0d" in low_url or "%0a" in low_url or "%00" in low_url:
-        raise ValueError("URL contains forbidden control characters (CRLF/NUL).")
-    raw = url.strip()
+    raw_in = url if isinstance(url, str) else ""
+    low_url = raw_in.lower()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_in) or any(
+        tok in low_url for tok in ("%0d", "%0a", "%00", "%09")
+    ):
+        raise ValueError("URL contains forbidden control characters (CRLF/NUL/TAB).")
+    raw = raw_in.strip()
     if not raw:
         raise ValueError("URL cannot be empty.")
     if "://" not in raw:
@@ -390,7 +433,13 @@ def _normalize_http_url(url: str, *, allow_loopback: bool = False) -> str:
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
     if not parsed.netloc or not parsed.hostname:
-        raise ValueError(f"Invalid URL: {url!r}")
+        raise ValueError(f"Invalid URL: {redact_text(url, allow_loopback=allow_loopback)!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Malformed URL port in: {redact_text(url, allow_loopback=allow_loopback)!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"URL port out of range (1-65535): {port}")
     _validate_target_host(parsed.hostname, allow_loopback=allow_loopback)
     return raw
 
@@ -405,8 +454,7 @@ def audit_http_headers(
 ) -> dict[str, Any]:
     """Fetch HTTP response headers and grade security posture."""
     normalized_url = _normalize_http_url(url, allow_loopback=allow_loopback)
-    if timeout <= 0:
-        raise ValueError("Timeout must be positive.")
+    timeout = validate_positive_timeout(timeout)
 
     def _check_redirect(response: httpx.Response) -> None:
         if response.is_redirect and "location" in response.headers:
@@ -421,26 +469,26 @@ def audit_http_headers(
             verify=verify_tls,
             event_hooks={"response": [_check_redirect]} if allow_redirects else None,
         ) as client:
-            resp = client.get(normalized_url)
-            final_url = str(resp.url)
-            is_https = urlparse(final_url).scheme.lower() == "https"
-            headers_map = dict(resp.headers)
-            set_cookies = resp.headers.get_list("set-cookie")
-            if len(set_cookies) > 1:
-                headers_map["set-cookie"] = "\n".join(set_cookies)
-            graded = grade_security_headers(
-                headers_map,
-                is_https=is_https,
-                allow_loopback=allow_loopback,
-            )
-            return {
-                "target_url": redact_text(normalized_url, allow_loopback=allow_loopback),
-                "final_url": redact_text(final_url, allow_loopback=allow_loopback),
-                "status_code": resp.status_code,
-                "reachable": True,
-                "error": None,
-                **graded,
-            }
+            with client.stream("GET", normalized_url) as resp:
+                final_url = str(resp.url)
+                is_https = urlparse(final_url).scheme.lower() == "https"
+                headers_map = dict(resp.headers)
+                set_cookies = resp.headers.get_list("set-cookie")
+                if len(set_cookies) > 1:
+                    headers_map["set-cookie"] = "\n".join(set_cookies)
+                graded = grade_security_headers(
+                    headers_map,
+                    is_https=is_https,
+                    allow_loopback=allow_loopback,
+                )
+                return {
+                    "target_url": redact_text(normalized_url, allow_loopback=allow_loopback),
+                    "final_url": redact_text(final_url, allow_loopback=allow_loopback),
+                    "status_code": resp.status_code,
+                    "reachable": True,
+                    "error": None,
+                    **graded,
+                }
     except ValueError:
         raise
     except (httpx.HTTPError, httpx.InvalidURL) as exc:

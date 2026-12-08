@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import math
 from pathlib import Path
 import socket
 import sys
@@ -27,6 +29,7 @@ from netsentinel.config import (
 from netsentinel.dns_audit import lookup_dns_records
 from netsentinel.http_grader import audit_http_headers
 from netsentinel.latency import format_stability_summary, probe_tcp_latency
+from netsentinel.privacy import atomic_write_text, redact_text, sanitize_data
 from netsentinel.reporter import export_html_report, export_json_report, export_sarif_report
 from netsentinel.scanner import parse_port_spec, scan_ports
 from netsentinel.storage import ScanRepository
@@ -34,12 +37,37 @@ from netsentinel.tls_inspector import inspect_tls
 from netsentinel.web import create_app
 
 
+def _normalize_bind_host(host: str) -> str:
+    cleaned = (host or "").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        return cleaned[1:-1]
+    return cleaned
+
+
 def check_port_available(host: str, port: int) -> bool:
-    """Pre-flight non-blocking TCP socket bind probe."""
+    """Pre-flight non-blocking TCP socket bind probe supporting IPv4 and IPv6 hosts."""
+    bind_host = _normalize_bind_host(host)
+    if not bind_host:
+        return False
+    family = socket.AF_INET
+    bind_target = bind_host
+    try:
+        ip_obj = ipaddress.ip_address(bind_host.split("%", 1)[0])
+        family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(bind_host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            if infos:
+                family = infos[0][0]
+                if infos[0][4] and infos[0][4][0]:
+                    bind_target = str(infos[0][4][0])
+        except OSError:
+            return False
+
     sock: Optional[socket.socket] = None
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind((host, port))
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.bind((bind_target, port))
         return True
     except OSError:
         return False
@@ -151,24 +179,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _print_result(data: Any, as_json: bool) -> None:
-    if as_json:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
-    else:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+def _print_result(data: Any, as_json: bool, *, allow_loopback: bool = False) -> None:
+    safe_payload = sanitize_data(data, allow_loopback=allow_loopback)
+    _ = as_json
+    text = json.dumps(safe_payload, indent=2, ensure_ascii=False)
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(json.dumps(safe_payload, indent=2, ensure_ascii=True))
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    allow_lb = bool(getattr(args, "allow_loopback", False))
     try:
         return _run_command(args)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except (ValueError, OSError) as exc:
+        msg = redact_text(f"Error: {exc}", allow_loopback=allow_lb)
+        try:
+            print(msg, file=sys.stderr)
+        except UnicodeEncodeError:
+            enc = getattr(sys.stderr, "encoding", None) or "ascii"
+            print(msg.encode(enc, errors="replace").decode(enc, errors="replace"), file=sys.stderr)
         return 2
 
 
 def _run_command(args: argparse.Namespace) -> int:
+    timeout_val = getattr(args, "timeout", None)
+    if timeout_val is not None and (not math.isfinite(timeout_val) or timeout_val <= 0):
+        raise ValueError("--timeout must be a finite positive number.")
 
     if args.command == "ports":
         ports_list = parse_port_spec(args.ports)
@@ -188,7 +228,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 payload=res,
                 score=float(res["open_count"]),
             )
-        _print_result(res, args.json)
+        _print_result(res, args.json, allow_loopback=args.allow_loopback)
         return 0
 
     if args.command == "latency":
@@ -209,9 +249,9 @@ def _run_command(args: argparse.Namespace) -> int:
                 score=res.get("avg_ms"),
             )
         if args.json:
-            _print_result(res, True)
+            _print_result(res, True, allow_loopback=args.allow_loopback)
         else:
-            print(format_stability_summary(res))
+            print(redact_text(format_stability_summary(res), allow_loopback=args.allow_loopback))
         return 0
 
     if args.command == "dns":
@@ -232,7 +272,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 payload=res,
                 score=float(res["mail_security_score"]),
             )
-        _print_result(res, args.json)
+        _print_result(res, args.json, allow_loopback=args.allow_loopback)
         return 0
 
     if args.command == "tls":
@@ -251,7 +291,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 payload=res,
                 status="completed" if res["connected"] else "error",
             )
-        _print_result(res, args.json)
+        _print_result(res, args.json, allow_loopback=args.allow_loopback)
         return 0
 
     if args.command == "http":
@@ -270,7 +310,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 status="completed" if res["reachable"] else "error",
                 score=float(res["score"]),
             )
-        _print_result(res, args.json)
+        _print_result(res, args.json, allow_loopback=args.allow_loopback)
         return 0
 
     if args.command == "sweep":
@@ -323,41 +363,42 @@ def _run_command(args: argparse.Namespace) -> int:
             )
 
         if args.export_html:
-            args.export_html.parent.mkdir(parents=True, exist_ok=True)
-            args.export_html.write_text(
+            atomic_write_text(
+                args.export_html,
                 export_html_report(composite, allow_loopback=args.allow_loopback),
-                encoding="utf-8",
             )
         if args.export_json:
-            args.export_json.parent.mkdir(parents=True, exist_ok=True)
-            args.export_json.write_text(
+            atomic_write_text(
+                args.export_json,
                 export_json_report(composite, allow_loopback=args.allow_loopback),
-                encoding="utf-8",
             )
         if args.export_sarif:
-            args.export_sarif.parent.mkdir(parents=True, exist_ok=True)
-            args.export_sarif.write_text(
+            atomic_write_text(
+                args.export_sarif,
                 export_sarif_report(composite, allow_loopback=args.allow_loopback),
-                encoding="utf-8",
             )
-        _print_result(composite, True)
+        _print_result(composite, True, allow_loopback=args.allow_loopback)
         return 0
 
     if args.command == "history":
+        if args.limit <= 0:
+            raise ValueError("--limit must be a positive integer.")
         repo = ScanRepository(db_path=args.db)
         rows = repo.list_scans(limit=args.limit, scan_type=args.scan_type)
         _print_result({"count": len(rows), "scans": rows}, args.json)
         return 0
 
     if args.command == "serve":
-        if not check_port_available(args.host, args.port):
-            print(
-                f"Error: {args.host}:{args.port} is already in use or cannot be bound.",
-                file=sys.stderr,
+        bind_host = _normalize_bind_host(args.host)
+        if not check_port_available(bind_host, args.port):
+            safe_msg = redact_text(
+                f"Error: {bind_host}:{args.port} is already in use or cannot be bound.",
+                allow_loopback=args.allow_loopback,
             )
+            print(safe_msg, file=sys.stderr)
             return 1
         app = create_app(db_path=args.db, allow_loopback=args.allow_loopback)
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        uvicorn.run(app, host=bind_host, port=args.port, log_level="info")
         return 0
 
     return 1

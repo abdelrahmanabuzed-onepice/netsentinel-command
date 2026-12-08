@@ -154,3 +154,34 @@ def test_compute_stability_index_and_summary() -> None:
     assert "[STABLE 100/100]" in line
     assert "203.0.113.5" not in line
     assert "[REDACTED-IP]:443" in line
+
+
+def test_cycle279_nonfinite_latency_stability_and_scanner_module_guards() -> None:
+    from netsentinel.http_grader import audit_http_headers
+    from netsentinel.scanner import scan_port, scan_ports
+    from netsentinel.tls_inspector import inspect_tls
+
+    stats = compute_latency_stats([float("nan"), 10.0, float("inf"), 20.0])
+    assert stats["min_ms"] == 10.0
+    assert stats["max_ms"] == 20.0
+    assert stats["avg_ms"] == 15.0
+    assert stats["jitter_ms"] == 10.0
+
+    empty_nan = compute_latency_stats([float("nan"), float("inf")])
+    assert empty_nan["avg_ms"] is None
+
+    nan_stab = compute_stability_index(loss_pct=float("nan"), jitter_ms=1.0, avg_ms=10.0, received=2)
+    assert nan_stab["grade"] == "OFFLINE"
+    assert nan_stab["score"] == 0
+
+    for fn in (
+        lambda: probe_tcp_latency("127.0.0.1", port=443, timeout=float("nan"), allow_loopback=True),
+        lambda: probe_tcp_latency("127.0.0.1", port=443, interval=float("nan"), allow_loopback=True),
+        lambda: scan_port("127.0.0.1", 80, timeout=float("inf"), allow_loopback=True),
+        lambda: scan_ports("127.0.0.1", ports=[True], allow_loopback=True),  # type: ignore[list-item]
+        lambda: audit_http_headers("https://example.com", timeout=float("nan")),
+        lambda: inspect_tls("example.com", timeout=True),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError):
+            fn()
+

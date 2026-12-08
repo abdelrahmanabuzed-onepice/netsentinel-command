@@ -5,21 +5,22 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import html
 import json
+import math
 from string import Template
 from typing import Any, Mapping
 
 from netsentinel.config import FRAGMENTS_DIR, TEMPLATES_DIR
-from netsentinel.privacy import sanitize_data
+from netsentinel.privacy import read_safe_text_file, sanitize_data
 
 
 def _load_template(name: str) -> Template:
     path = TEMPLATES_DIR / name
-    return Template(path.read_text(encoding="utf-8"))
+    return Template(read_safe_text_file(path, max_bytes=2 * 1024 * 1024))
 
 
 def _load_fragment(name: str) -> Template:
     path = FRAGMENTS_DIR / name
-    return Template(path.read_text(encoding="utf-8"))
+    return Template(read_safe_text_file(path, max_bytes=1 * 1024 * 1024))
 
 
 def _esc(val: Any, fallback: str = "-") -> str:
@@ -391,11 +392,12 @@ def export_sarif_report(
     for adv in http_sec.get("advisories") or []:
         hdr = str(adv.get("header", "HTTP-Advisory"))
         sev = str(adv.get("severity", "LOW")).upper()
+        sarif_level = "error" if sev in ("CRITICAL", "HIGH") else ("warning" if sev == "MEDIUM" else "note")
         _add_result(
             f"http_advisory_{hdr.lower().replace('-', '_')}",
             f"HTTP Hardening Advisory: {hdr}",
             str(adv.get("note") or hdr),
-            "warning" if sev == "MEDIUM" else "note",
+            sarif_level,
         )
 
     tls_sec = norm["tls"]
@@ -426,7 +428,12 @@ def export_sarif_report(
                 "warning",
             )
         days_left = tls_sec.get("days_remaining")
-        if isinstance(days_left, (int, float)) and days_left <= 14:
+        if (
+            isinstance(days_left, (int, float))
+            and not isinstance(days_left, bool)
+            and math.isfinite(days_left)
+            and days_left <= 14
+        ):
             _add_result(
                 "tls_expiring_certificate",
                 "TLS Certificate Near Expiry or Expired",
@@ -437,19 +444,22 @@ def export_sarif_report(
     dns_sec = norm["dns"]
     if dns_sec:
         spf = dns_sec.get("spf") or {}
-        if str(spf.get("status", "")).lower() in ("missing", "weak"):
+        spf_status = str(spf.get("status", "")).lower()
+        if spf_status in ("critical", "missing", "weak", "invalid"):
             _add_result(
                 "dns_spf_posture",
-                "Weak or Missing SPF Record",
+                "Weak, Critical, or Missing SPF Record",
                 "; ".join(str(x) for x in (spf.get("findings") or ["SPF posture weak or absent"])),
-                "warning",
+                "error" if spf_status == "critical" else "warning",
             )
         dmarc = dns_sec.get("dmarc") or {}
-        if str(dmarc.get("policy", "")).lower() in ("none", "missing", ""):
+        dmarc_policy = str(dmarc.get("policy", "")).lower()
+        dmarc_status = str(dmarc.get("status", "")).lower()
+        if dmarc_policy in ("none", "missing", "") or dmarc_status in ("missing", "weak", "invalid"):
             _add_result(
                 "dns_dmarc_posture",
                 "Unenforced or Missing DMARC Policy",
-                "; ".join(str(x) for x in (dmarc.get("findings") or ["DMARC policy is missing or set to p=none"])),
+                "; ".join(str(x) for x in (dmarc.get("findings") or ["DMARC policy is missing or not enforced"])),
                 "warning",
             )
 

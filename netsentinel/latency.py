@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import socket
 import threading
 import time
@@ -12,7 +13,7 @@ from netsentinel.config import (
     DEFAULT_LATENCY_INTERVAL,
     DEFAULT_LATENCY_TIMEOUT,
 )
-from netsentinel.privacy import redact_ip, redact_text, validate_ssrf_target
+from netsentinel.privacy import redact_ip, redact_text, validate_positive_timeout, validate_ssrf_target
 from netsentinel.scanner import resolve_host_ip
 
 
@@ -23,16 +24,26 @@ def compute_stability_index(
     received: int = 1,
 ) -> dict[str, Any]:
     """Compute a 0-100 connection stability score and grade from loss, jitter, and RTT."""
-    if received <= 0 or loss_pct >= 100.0 or avg_ms is None:
+    if received <= 0 or avg_ms is None or isinstance(loss_pct, bool):
         return {
             "score": 0,
             "grade": "OFFLINE",
             "summary": "100% packet loss (target unreachable)",
         }
 
-    loss_val = max(0.0, float(loss_pct))
-    jitter_val = max(0.0, float(jitter_ms or 0.0))
-    avg_val = max(0.0, float(avg_ms))
+    loss_cand = float(loss_pct)
+    avg_cand = float(avg_ms) if not isinstance(avg_ms, bool) else float("nan")
+    jitter_cand = float(jitter_ms if jitter_ms is not None and not isinstance(jitter_ms, bool) else 0.0)
+    if not (math.isfinite(loss_cand) and math.isfinite(avg_cand) and math.isfinite(jitter_cand)) or loss_cand >= 100.0:
+        return {
+            "score": 0,
+            "grade": "OFFLINE",
+            "summary": "100% packet loss (target unreachable)",
+        }
+
+    loss_val = max(0.0, loss_cand)
+    jitter_val = max(0.0, jitter_cand)
+    avg_val = max(0.0, avg_cand)
 
     loss_penalty = loss_val * 1.5
     jitter_penalty = min(30.0, max(0.0, jitter_val - 5.0) * 0.6)
@@ -62,11 +73,21 @@ def format_stability_summary(report: Mapping[str, Any]) -> str:
     """Render a compact redaction-safe single-line latency and stability banner for CLI."""
     stability = report.get("stability")
     if not isinstance(stability, Mapping):
+        raw_loss = report.get("loss_pct", 100.0)
+        try:
+            safe_loss = 100.0 if isinstance(raw_loss, bool) else float(raw_loss)
+        except (TypeError, ValueError, OverflowError):
+            safe_loss = 100.0
+        raw_recv = report.get("received", 0)
+        try:
+            safe_recv = 0 if isinstance(raw_recv, bool) else int(raw_recv)
+        except (TypeError, ValueError, OverflowError):
+            safe_recv = 0
         stability = compute_stability_index(
-            loss_pct=float(report.get("loss_pct", 100.0)),
+            loss_pct=safe_loss,
             jitter_ms=report.get("jitter_ms"),
             avg_ms=report.get("avg_ms"),
-            received=int(report.get("received", 0)),
+            received=safe_recv,
         )
     target = redact_text(str(report.get("target", "-")))
     port = report.get("port", "-")
@@ -85,7 +106,12 @@ def format_stability_summary(report: Mapping[str, Any]) -> str:
 
 def compute_latency_stats(samples_ms: Sequence[float]) -> dict[str, Optional[float]]:
     """Compute min, avg, max, p95, and consecutive-difference jitter in ms."""
-    if not samples_ms:
+    finite_samples = [
+        float(x)
+        for x in samples_ms
+        if not isinstance(x, bool) and math.isfinite(float(x))
+    ]
+    if not finite_samples:
         return {
             "min_ms": None,
             "avg_ms": None,
@@ -94,7 +120,7 @@ def compute_latency_stats(samples_ms: Sequence[float]) -> dict[str, Optional[flo
             "jitter_ms": None,
         }
 
-    ordered = sorted(float(x) for x in samples_ms)
+    ordered = sorted(finite_samples)
     n = len(ordered)
     min_val = ordered[0]
     max_val = ordered[-1]
@@ -109,10 +135,10 @@ def compute_latency_stats(samples_ms: Sequence[float]) -> dict[str, Optional[flo
         frac = pos - lo
         p95_val = ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
-    if len(samples_ms) >= 2:
+    if len(finite_samples) >= 2:
         diffs = [
-            abs(float(samples_ms[i]) - float(samples_ms[i - 1]))
-            for i in range(1, len(samples_ms))
+            abs(finite_samples[i] - finite_samples[i - 1])
+            for i in range(1, len(finite_samples))
         ]
         jitter_val = sum(diffs) / len(diffs)
     else:
@@ -140,12 +166,13 @@ def probe_tcp_latency(
     """Measure TCP handshake RTT statistics across multiple probes."""
     if not (host or "").strip():
         raise ValueError("Target host cannot be empty.")
-    if not (1 <= port <= 65535):
-        raise ValueError(f"Port must be between 1 and 65535, got {port}")
-    if count < 1 or count > 100:
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535, got {port!r}")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 100:
         raise ValueError("Probe count must be between 1 and 100.")
-    if timeout <= 0:
-        raise ValueError("Timeout must be positive.")
+    timeout = validate_positive_timeout(timeout)
+    if isinstance(interval, bool) or not math.isfinite(float(interval)) or float(interval) < 0:
+        raise ValueError("Interval must be non-negative and finite.")
     clean_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
 
     resolved_ip = ""

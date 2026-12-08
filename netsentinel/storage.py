@@ -9,7 +9,12 @@ import sqlite3
 from typing import Any, Mapping, Optional
 
 from netsentinel.config import DEFAULT_DB_PATH, SQLITE_BUSY_TIMEOUT_MS
-from netsentinel.privacy import redact_text, sanitize_data
+from netsentinel.privacy import (
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    redact_text,
+    sanitize_data,
+)
 
 _CREATE_SCANS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS scans (
@@ -39,11 +44,20 @@ class ScanRepository:
         allow_loopback: bool = False,
     ) -> None:
         self.db_path: Path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        raw_db = str(self.db_path)
+        if (
+            any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_db)
+            or is_symlink_or_reparse(self.db_path)
+            or has_symlink_or_reparse_ancestor(self.db_path)
+        ):
+            raise ValueError(f"Invalid or unsafe SQLite database path: {redact_text(raw_db, allow_loopback=allow_loopback)}")
         self.allow_loopback: bool = allow_loopback
         self.init_db()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if is_symlink_or_reparse(self.db_path) or has_symlink_or_reparse_ancestor(self.db_path):
+            raise ValueError(f"Invalid or unsafe SQLite database path: {redact_text(str(self.db_path), allow_loopback=self.allow_loopback)}")
         conn = sqlite3.connect(str(self.db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -131,6 +145,8 @@ class ScanRepository:
         scan_type: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """List recent scans ordered newest-first."""
+        if isinstance(limit, bool):
+            raise ValueError("limit must be a positive integer.")
         safe_limit = max(1, min(int(limit), 500))
         conn = self._connect()
         try:

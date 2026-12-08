@@ -16,11 +16,11 @@ def tcp_banner_server() -> Iterator[tuple[str, int]]:
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
     srv.listen(16)
+    srv.settimeout(0.1)
     port = srv.getsockname()[1]
     stop_event = threading.Event()
 
     def _serve() -> None:
-        srv.settimeout(0.1)
         while not stop_event.is_set():
             try:
                 conn, _ = srv.accept()

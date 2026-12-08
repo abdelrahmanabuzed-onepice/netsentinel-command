@@ -178,4 +178,27 @@ def test_markdown_backtick_sanitization_and_sarif_single_line_messages() -> None
         assert "\n" not in res["message"]["text"]
 
 
+def test_cycle_513_sarif_high_cors_critical_spf_and_weak_dmarc() -> None:
+    report = {
+        "target": "example.org",
+        "dns": {
+            "spf": {"status": "critical", "findings": ["CRITICAL: '+all' authorizes arbitrary senders."]},
+            "dmarc": {"policy": "reject", "status": "weak", "findings": ["CRITICAL: 'pct=0' neutralizes 'p=reject'."]},
+        },
+        "http": {
+            "checks": [],
+            "advisories": [
+                {
+                    "header": "Access-Control-Allow-Origin",
+                    "severity": "HIGH",
+                    "note": "Wildcard CORS origin '*' combined with Access-Control-Allow-Credentials: true.",
+                }
+            ],
+        },
+    }
+    sarif = json.loads(export_sarif_report(report))
+    by_rule = {item["ruleId"]: item for item in sarif["runs"][0]["results"]}
+    assert by_rule["http_advisory_access_control_allow_origin"]["level"] == "error"
+    assert by_rule["dns_spf_posture"]["level"] == "error"
+    assert by_rule["dns_dmarc_posture"]["level"] == "warning"
 
