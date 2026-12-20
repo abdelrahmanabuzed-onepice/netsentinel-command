@@ -18,12 +18,22 @@ dependencies = [
     "cryptography>=42.0.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "playwright>=1.48.0",
+]
+
 [project.scripts]
 netsentinel = "netsentinel.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["netsentinel*"]
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-ra"
+[tool.setuptools.package-data]
+netsentinel = [
+    "templates/*.html",
+    "templates/fragments/*.html",
+    "static/css/*.css",
+    "static/js/*.js",
+]

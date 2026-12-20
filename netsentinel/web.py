@@ -61,6 +61,7 @@ class LatencyProbeRequest(BaseModel):
 
 class DnsAuditRequest(BaseModel):
     domain: str = Field(..., min_length=1, max_length=255)
+    dkim_selectors: Optional[list[str]] = Field(default=None, max_length=16)
     timeout: float = Field(default=DEFAULT_DNS_TIMEOUT, gt=0.1, le=15.0)
 
 
@@ -127,6 +128,7 @@ def create_app(
     db_path: Optional[Path] = None,
     *,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> FastAPI:
     """Build and configure the decoupled FastAPI HUD application."""
     app = FastAPI(
@@ -135,9 +137,14 @@ def create_app(
         docs_url="/api/docs",
         redoc_url=None,
     )
-    repo = ScanRepository(db_path=db_path, allow_loopback=allow_loopback)
+    repo = ScanRepository(
+        db_path=db_path,
+        allow_loopback=allow_loopback,
+        allow_private=allow_private,
+    )
     app.state.repo = repo
     app.state.allow_loopback = allow_loopback
+    app.state.allow_private = allow_private
 
     if (
         STATIC_DIR.exists()
@@ -203,9 +210,10 @@ def create_app(
                 max_workers=req.max_workers,
                 grab_banner=req.grab_banner,
                 allow_loopback=allow_loopback,
+                allow_private=allow_private,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private)) from exc
 
         scan_id = repo.save_scan(
             scan_type="ports",
@@ -225,9 +233,10 @@ def create_app(
                 count=req.count,
                 timeout=req.timeout,
                 allow_loopback=allow_loopback,
+                allow_private=allow_private,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private)) from exc
 
         scan_id = repo.save_scan(
             scan_type="latency",
@@ -241,13 +250,16 @@ def create_app(
     @app.post("/api/audit/dns")
     def api_audit_dns(req: DnsAuditRequest) -> dict[str, Any]:
         try:
+            selectors = [s.strip() for s in (req.dkim_selectors or []) if s and s.strip()]
             result = lookup_dns_records(
                 req.domain,
                 timeout=req.timeout,
                 allow_loopback=allow_loopback,
+                allow_private=allow_private,
+                dkim_selectors=selectors or None,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private)) from exc
 
         scan_id = repo.save_scan(
             scan_type="dns",
@@ -271,9 +283,10 @@ def create_app(
                 timeout=req.timeout,
                 verify=req.verify,
                 allow_loopback=allow_loopback,
+                allow_private=allow_private,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private)) from exc
 
         score = 100.0 if (result["connected"] and result["verified"]) else (50.0 if result["connected"] else 0.0)
         scan_id = repo.save_scan(
@@ -293,9 +306,10 @@ def create_app(
                 timeout=req.timeout,
                 verify_tls=req.verify_tls,
                 allow_loopback=allow_loopback,
+                allow_private=allow_private,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private)) from exc
 
         scan_id = repo.save_scan(
             scan_type="http",
@@ -315,6 +329,7 @@ def create_app(
                 port_list,
                 timeout=req.timeout,
                 allow_loopback=allow_loopback,
+                allow_private=allow_private,
             )
             lat_res = probe_tcp_latency(
                 req.host,
@@ -322,6 +337,7 @@ def create_app(
                 count=3,
                 timeout=req.timeout,
                 allow_loopback=allow_loopback,
+                allow_private=allow_private,
             )
             composite: dict[str, Any] = {
                 "scan_type": "full",
@@ -334,6 +350,7 @@ def create_app(
                     req.domain,
                     timeout=req.timeout,
                     allow_loopback=allow_loopback,
+                    allow_private=allow_private,
                 )
             if req.tls_port:
                 composite["tls"] = inspect_tls(
@@ -341,15 +358,17 @@ def create_app(
                     port=req.tls_port,
                     timeout=req.timeout,
                     allow_loopback=allow_loopback,
+                    allow_private=allow_private,
                 )
             if req.http_url and req.http_url.strip():
                 composite["http"] = audit_http_headers(
                     req.http_url,
                     timeout=req.timeout,
                     allow_loopback=allow_loopback,
+                    allow_private=allow_private,
                 )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private)) from exc
 
         score_parts = []
         if "dns" in composite:
@@ -380,14 +399,14 @@ def create_app(
         scan_type: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         scans = repo.list_scans(limit=limit, scan_type=scan_type)
-        return {"count": len(scans), "scans": sanitize_data(scans, allow_loopback=allow_loopback)}
+        return {"count": len(scans), "scans": sanitize_data(scans, allow_loopback=allow_loopback, allow_private=allow_private)}
 
     @app.get("/api/scans/{scan_id}")
     def api_get_scan(scan_id: int = ApiPath(..., ge=1)) -> dict[str, Any]:
         record = repo.get_scan(scan_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Scan #{scan_id} not found.")
-        return sanitize_data(record, allow_loopback=allow_loopback)
+        return sanitize_data(record, allow_loopback=allow_loopback, allow_private=allow_private)
 
     @app.delete("/api/scans/{scan_id}")
     def api_delete_scan(scan_id: int = ApiPath(..., ge=1)) -> dict[str, Any]:
@@ -406,7 +425,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Scan #{scan_id} not found.")
 
         if format == "json":
-            content = export_json_report(record, allow_loopback=allow_loopback)
+            content = export_json_report(record, allow_loopback=allow_loopback, allow_private=allow_private)
             return Response(
                 content=content,
                 media_type="application/json; charset=utf-8",
@@ -415,7 +434,7 @@ def create_app(
                 },
             )
         if format == "md":
-            md_doc = export_markdown_report(record, allow_loopback=allow_loopback)
+            md_doc = export_markdown_report(record, allow_loopback=allow_loopback, allow_private=allow_private)
             return Response(
                 content=md_doc,
                 media_type="text/markdown; charset=utf-8",
@@ -424,7 +443,7 @@ def create_app(
                 },
             )
         if format == "sarif":
-            sarif_doc = export_sarif_report(record, allow_loopback=allow_loopback)
+            sarif_doc = export_sarif_report(record, allow_loopback=allow_loopback, allow_private=allow_private)
             return Response(
                 content=sarif_doc,
                 media_type="application/sarif+json; charset=utf-8",
@@ -433,7 +452,7 @@ def create_app(
                 },
             )
 
-        html_doc = export_html_report(record, allow_loopback=allow_loopback)
+        html_doc = export_html_report(record, allow_loopback=allow_loopback, allow_private=allow_private)
         return Response(
             content=html_doc,
             media_type="text/html; charset=utf-8",

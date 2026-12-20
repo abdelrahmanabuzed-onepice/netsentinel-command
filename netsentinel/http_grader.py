@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import re
 from typing import Any, Mapping, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
 from netsentinel.config import DEFAULT_HTTP_TIMEOUT
-from netsentinel.privacy import redact_text, validate_positive_timeout, validate_ssrf_target
+from netsentinel.privacy import (
+    redact_text,
+    validate_and_pin_ssrf_target,
+    validate_positive_timeout,
+    validate_ssrf_target,
+)
 
 _STRONG_REFERRER_POLICIES = {
     "no-referrer",
@@ -51,6 +56,7 @@ def grade_security_headers(
     *,
     is_https: bool = False,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
     """Grade the 5 core HTTP security headers and report info disclosures."""
     norm = {str(k).strip().lower(): str(v).strip() for k, v in headers.items()}
@@ -357,6 +363,7 @@ def grade_security_headers(
                     "note": redact_text(
                         note_msg,
                         allow_loopback=allow_loopback,
+                        allow_private=allow_private,
                     ),
                 }
             )
@@ -412,12 +419,17 @@ def grade_security_headers(
     }
 
 
-def _validate_target_host(host: str, *, allow_loopback: bool = False) -> None:
+def _validate_target_host(host: str, *, allow_loopback: bool = False) -> tuple[str, str]:
     """Block cloud IMDS/link-local SSRF targets, DNS rebinding, and loopback hosts when disallowed."""
-    validate_ssrf_target(host, allow_loopback=allow_loopback)
+    return validate_and_pin_ssrf_target(host, allow_loopback=allow_loopback)
 
 
-def _normalize_http_url(url: str, *, allow_loopback: bool = False) -> str:
+def _normalize_and_pin_http_url(
+    url: str,
+    *,
+    allow_loopback: bool = False,
+    allow_private: bool = False,
+) -> tuple[str, str, str, Optional[str]]:
     raw_in = url if isinstance(url, str) else ""
     low_url = raw_in.lower()
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_in) or any(
@@ -433,14 +445,40 @@ def _normalize_http_url(url: str, *, allow_loopback: bool = False) -> str:
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
     if not parsed.netloc or not parsed.hostname:
-        raise ValueError(f"Invalid URL: {redact_text(url, allow_loopback=allow_loopback)!r}")
+        raise ValueError(
+            f"Invalid URL: {redact_text(url, allow_loopback=allow_loopback, allow_private=allow_private)!r}"
+        )
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Malformed URL port in: {redact_text(url, allow_loopback=allow_loopback)!r}") from exc
+        raise ValueError(
+            f"Malformed URL port in: {redact_text(url, allow_loopback=allow_loopback, allow_private=allow_private)!r}"
+        ) from exc
     if port is not None and not (1 <= port <= 65535):
         raise ValueError(f"URL port out of range (1-65535): {port}")
-    _validate_target_host(parsed.hostname, allow_loopback=allow_loopback)
+    orig_host, pinned_ip = _validate_target_host(parsed.hostname, allow_loopback=allow_loopback)
+    connect_url = raw
+    sni_host: Optional[str] = None
+    if pinned_ip and pinned_ip != orig_host:
+        pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip and not pinned_ip.startswith("[") else pinned_ip
+        auth_prefix = ""
+        if parsed.username is not None:
+            auth_prefix = parsed.username
+            if parsed.password is not None:
+                auth_prefix += f":{parsed.password}"
+            auth_prefix += "@"
+        port_suffix = f":{port}" if port is not None else ""
+        pinned_netloc = f"{auth_prefix}{pinned_host}{port_suffix}"
+        connect_url = urlunparse(parsed._replace(netloc=pinned_netloc))
+        sni_host = orig_host if parsed.scheme.lower() == "https" else None
+    host_header = f"[{orig_host}]" if ":" in orig_host and not orig_host.startswith("[") else orig_host
+    if port is not None:
+        host_header = f"{host_header}:{port}"
+    return raw, connect_url, host_header, sni_host
+
+
+def _normalize_http_url(url: str, *, allow_loopback: bool = False) -> str:
+    raw, _, _, _ = _normalize_and_pin_http_url(url, allow_loopback=allow_loopback)
     return raw
 
 
@@ -451,53 +489,75 @@ def audit_http_headers(
     allow_redirects: bool = True,
     verify_tls: bool = True,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
     """Fetch HTTP response headers and grade security posture."""
-    normalized_url = _normalize_http_url(url, allow_loopback=allow_loopback)
+    normalized_url, connect_url, host_hdr, sni_host = _normalize_and_pin_http_url(
+        url, allow_loopback=allow_loopback, allow_private=allow_private
+    )
     timeout = validate_positive_timeout(timeout)
-
-    def _check_redirect(response: httpx.Response) -> None:
-        if response.is_redirect and "location" in response.headers:
-            target = urljoin(str(response.url), response.headers["location"])
-            _normalize_http_url(target, allow_loopback=allow_loopback)
 
     try:
         with httpx.Client(
             timeout=timeout,
-            follow_redirects=allow_redirects,
-            max_redirects=5,
+            follow_redirects=False,
             verify=verify_tls,
-            event_hooks={"response": [_check_redirect]} if allow_redirects else None,
         ) as client:
-            with client.stream("GET", normalized_url) as resp:
-                final_url = str(resp.url)
-                is_https = urlparse(final_url).scheme.lower() == "https"
-                headers_map = dict(resp.headers)
-                set_cookies = resp.headers.get_list("set-cookie")
-                if len(set_cookies) > 1:
-                    headers_map["set-cookie"] = "\n".join(set_cookies)
-                graded = grade_security_headers(
-                    headers_map,
-                    is_https=is_https,
-                    allow_loopback=allow_loopback,
-                )
-                return {
-                    "target_url": redact_text(normalized_url, allow_loopback=allow_loopback),
-                    "final_url": redact_text(final_url, allow_loopback=allow_loopback),
-                    "status_code": resp.status_code,
-                    "reachable": True,
-                    "error": None,
-                    **graded,
-                }
+            cur_display_url = normalized_url
+            cur_connect_url = connect_url
+            cur_host_hdr = host_hdr
+            cur_sni_host = sni_host
+            for _hop in range(6):
+                req_headers = {"Host": cur_host_hdr} if cur_connect_url != cur_display_url else None
+                req_ext = {"sni_hostname": cur_sni_host} if cur_sni_host else None
+                with client.stream(
+                    "GET",
+                    cur_connect_url,
+                    headers=req_headers,
+                    extensions=req_ext,
+                ) as resp:
+                    if allow_redirects and resp.is_redirect and "location" in resp.headers:
+                        if _hop >= 5:
+                            raise httpx.TooManyRedirects("Exceeded maximum redirects (5).")
+                        next_url = urljoin(cur_display_url, resp.headers["location"])
+                        cur_display_url, cur_connect_url, cur_host_hdr, cur_sni_host = (
+                            _normalize_and_pin_http_url(
+                                next_url,
+                                allow_loopback=allow_loopback,
+                                allow_private=allow_private,
+                            )
+                        )
+                        continue
+                    final_url = cur_display_url if cur_connect_url != cur_display_url else str(resp.url)
+                    is_https = urlparse(final_url).scheme.lower() == "https"
+                    headers_map = dict(resp.headers)
+                    set_cookies = resp.headers.get_list("set-cookie")
+                    if len(set_cookies) > 1:
+                        headers_map["set-cookie"] = "\n".join(set_cookies)
+                    graded = grade_security_headers(
+                        headers_map,
+                        is_https=is_https,
+                        allow_loopback=allow_loopback,
+                        allow_private=allow_private,
+                    )
+                    return {
+                        "target_url": redact_text(normalized_url, allow_loopback=allow_loopback, allow_private=allow_private),
+                        "final_url": redact_text(final_url, allow_loopback=allow_loopback, allow_private=allow_private),
+                        "status_code": resp.status_code,
+                        "reachable": True,
+                        "error": None,
+                        **graded,
+                    }
+            raise httpx.TooManyRedirects("Exceeded maximum redirects (5).")
     except ValueError:
         raise
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         return {
-            "target_url": redact_text(normalized_url, allow_loopback=allow_loopback),
+            "target_url": redact_text(normalized_url, allow_loopback=allow_loopback, allow_private=allow_private),
             "final_url": "",
             "status_code": None,
             "reachable": False,
-            "error": redact_text(str(exc), allow_loopback=allow_loopback),
+            "error": redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private),
             "score": 0,
             "max_score": 100,
             "grade": "F",

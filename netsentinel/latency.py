@@ -13,8 +13,12 @@ from netsentinel.config import (
     DEFAULT_LATENCY_INTERVAL,
     DEFAULT_LATENCY_TIMEOUT,
 )
-from netsentinel.privacy import redact_ip, redact_text, validate_positive_timeout, validate_ssrf_target
-from netsentinel.scanner import resolve_host_ip
+from netsentinel.privacy import (
+    redact_ip,
+    redact_text,
+    validate_and_pin_ssrf_target,
+    validate_positive_timeout,
+)
 
 
 def compute_stability_index(
@@ -69,7 +73,12 @@ def compute_stability_index(
     }
 
 
-def format_stability_summary(report: Mapping[str, Any]) -> str:
+def format_stability_summary(
+    report: Mapping[str, Any],
+    *,
+    allow_loopback: bool = False,
+    allow_private: bool = False,
+) -> str:
     """Render a compact redaction-safe single-line latency and stability banner for CLI."""
     stability = report.get("stability")
     if not isinstance(stability, Mapping):
@@ -89,7 +98,11 @@ def format_stability_summary(report: Mapping[str, Any]) -> str:
             avg_ms=report.get("avg_ms"),
             received=safe_recv,
         )
-    target = redact_text(str(report.get("target", "-")))
+    target = redact_text(
+        str(report.get("target", "-")),
+        allow_loopback=allow_loopback,
+        allow_private=allow_private,
+    )
     port = report.get("port", "-")
     sent = report.get("sent", 0)
     received = report.get("received", 0)
@@ -162,6 +175,7 @@ def probe_tcp_latency(
     interval: float = DEFAULT_LATENCY_INTERVAL,
     stop_event: Optional[threading.Event] = None,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
     """Measure TCP handshake RTT statistics across multiple probes."""
     if not (host or "").strip():
@@ -173,14 +187,15 @@ def probe_tcp_latency(
     timeout = validate_positive_timeout(timeout)
     if isinstance(interval, bool) or not math.isfinite(float(interval)) or float(interval) < 0:
         raise ValueError("Interval must be non-negative and finite.")
-    clean_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
+    clean_host, resolved_ip = validate_and_pin_ssrf_target(host, allow_loopback=allow_loopback)
 
-    resolved_ip = ""
     resolve_error: Optional[str] = None
-    try:
-        resolved_ip = resolve_host_ip(clean_host)
-    except OSError as exc:
-        resolve_error = redact_text(str(exc), allow_loopback=allow_loopback)
+    if not resolved_ip:
+        resolve_error = redact_text(
+            f"Unable to resolve host: {clean_host}",
+            allow_loopback=allow_loopback,
+            allow_private=allow_private,
+        )
 
     samples_ms: list[float] = []
     probe_records: list[dict[str, Any]] = []
@@ -210,7 +225,7 @@ def probe_tcp_latency(
                         "seq": seq,
                         "status": "error",
                         "rtt_ms": None,
-                        "error": redact_text(str(exc), allow_loopback=allow_loopback),
+                        "error": redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private),
                     }
                 )
             finally:
@@ -238,8 +253,8 @@ def probe_tcp_latency(
     )
 
     return {
-        "target": redact_text(clean_host, allow_loopback=allow_loopback),
-        "resolved_ip": redact_ip(resolved_ip, allow_loopback=allow_loopback) if resolved_ip else "",
+        "target": redact_text(clean_host, allow_loopback=allow_loopback, allow_private=allow_private),
+        "resolved_ip": redact_ip(resolved_ip, allow_loopback=allow_loopback, allow_private=allow_private) if resolved_ip else "",
         "port": port,
         "sent": sent,
         "received": received,

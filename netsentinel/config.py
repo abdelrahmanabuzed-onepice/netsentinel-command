@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-BASE_DIR: Path = Path(__file__).resolve().parent.parent
-TEMPLATES_DIR: Path = BASE_DIR / "templates"
+PKG_DIR: Path = Path(__file__).resolve().parent
+BASE_DIR: Path = PKG_DIR.parent
+TEMPLATES_DIR: Path = (PKG_DIR / "templates") if (PKG_DIR / "templates").is_dir() else (BASE_DIR / "templates")
 FRAGMENTS_DIR: Path = TEMPLATES_DIR / "fragments"
-STATIC_DIR: Path = BASE_DIR / "static"
-DEFAULT_DATA_DIR: Path = BASE_DIR / "data"
-DEFAULT_DB_PATH: Path = DEFAULT_DATA_DIR / "netsentinel.sqlite3"
+STATIC_DIR: Path = (PKG_DIR / "static") if (PKG_DIR / "static").is_dir() else (BASE_DIR / "static")
+if (
+    (BASE_DIR / "pyproject.toml").is_file()
+    and "site-packages" not in BASE_DIR.parts
+    and "dist-packages" not in BASE_DIR.parts
+):
+    DEFAULT_DATA_DIR: Path = BASE_DIR / "data"
+else:
+    _user_base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share"))
+    DEFAULT_DATA_DIR = _user_base / "netsentinel-command"
+DEFAULT_DB_PATH: Path = Path(
+    os.environ.get("NETSENTINEL_DB", str(DEFAULT_DATA_DIR / "netsentinel.sqlite3"))
+)
 
 DEFAULT_HOST: str = "127.0.0.1"
 DEFAULT_PORT: int = 8470

@@ -39,9 +39,14 @@ def export_json_report(
     report: Mapping[str, Any],
     *,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> str:
     """Serialize sanitized diagnostic report to formatted JSON."""
-    sanitized = sanitize_data(dict(report), allow_loopback=allow_loopback)
+    sanitized = sanitize_data(
+        dict(report),
+        allow_loopback=allow_loopback,
+        allow_private=allow_private,
+    )
     return json.dumps(sanitized, indent=2, ensure_ascii=False)
 
 
@@ -86,9 +91,14 @@ def export_html_report(
     report: Mapping[str, Any],
     *,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> str:
     """Render a standalone dark Obsidian & Gold HTML diagnostic report."""
-    sanitized = sanitize_data(dict(report), allow_loopback=allow_loopback)
+    sanitized = sanitize_data(
+        dict(report),
+        allow_loopback=allow_loopback,
+        allow_private=allow_private,
+    )
     norm = _normalize_report_sections(sanitized)
 
     report_tpl = _load_template("report.html")
@@ -247,9 +257,14 @@ def export_markdown_report(
     report: Mapping[str, Any],
     *,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> str:
     """Render a redacted Markdown diagnostic summary for sharing or AI triage."""
-    sanitized = sanitize_data(dict(report), allow_loopback=allow_loopback)
+    sanitized = sanitize_data(
+        dict(report),
+        allow_loopback=allow_loopback,
+        allow_private=allow_private,
+    )
     norm = _normalize_report_sections(sanitized)
     lines = [
         f"# NetSentinel Diagnostic Report — `{_md_inline(norm['target'], 'unknown')}`",
@@ -340,9 +355,14 @@ def export_sarif_report(
     report: Mapping[str, Any],
     *,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> str:
     """Export sanitized diagnostic findings in SARIF v2.1.0 format."""
-    sanitized = sanitize_data(dict(report), allow_loopback=allow_loopback)
+    sanitized = sanitize_data(
+        dict(report),
+        allow_loopback=allow_loopback,
+        allow_private=allow_private,
+    )
     norm = _normalize_report_sections(sanitized)
     target = norm["target"]
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import logging
 import os
 import re
 import socket
@@ -12,7 +13,14 @@ import tempfile
 from typing import Any, Mapping, Optional
 
 from netsentinel.config import DEFAULT_TLS_TIMEOUT
-from netsentinel.privacy import redact_ip, redact_text, validate_positive_timeout, validate_ssrf_target
+from netsentinel.privacy import (
+    redact_ip,
+    redact_text,
+    validate_and_pin_ssrf_target,
+    validate_positive_timeout,
+)
+
+logger = logging.getLogger("netsentinel.tls")
 
 _CERT_DATE_FMT = "%b %d %H:%M:%S %Y %Z"
 _DEPRECATED_TLS_PROTOCOLS = {"sslv2", "sslv3", "tlsv1", "tlsv1.0", "tlsv1.1"}
@@ -39,6 +47,7 @@ def detect_tls_interception(
     issuer: Mapping[str, Any],
     *,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> Optional[str]:
     """Identify local antivirus web shields or corporate SSL inspection proxies from cert issuer fields."""
     if not isinstance(issuer, Mapping):
@@ -52,7 +61,7 @@ def detect_tls_interception(
         return None
     for needle, label in _TLS_INTERCEPTION_SIGNATURES:
         if needle in joined:
-            return redact_text(label, allow_loopback=allow_loopback)
+            return redact_text(label, allow_loopback=allow_loopback, allow_private=allow_private)
     return None
 
 
@@ -149,7 +158,8 @@ def _decode_der_cert(der_bytes: bytes) -> dict[str, Any]:
         }
     except ImportError:
         pass
-    except Exception:
+    except Exception as exc:
+        logger.debug("cryptography DER cert decode failed: %s", redact_text(str(exc)))
         return {}
 
     decoder = getattr(ssl._ssl, "_test_decode_cert", None)  # type: ignore[attr-defined]
@@ -164,7 +174,8 @@ def _decode_der_cert(der_bytes: bytes) -> dict[str, Any]:
             handle.write(pem)
         decoded = decoder(tmp_path)
         return dict(decoded) if isinstance(decoded, dict) else {}
-    except Exception:
+    except Exception as exc:
+        logger.debug("Fallback SSL DER cert decode failed: %s", redact_text(str(exc)))
         return {}
     finally:
         if tmp_path is not None:
@@ -179,6 +190,7 @@ def parse_peer_cert(
     *,
     now: Optional[datetime] = None,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
     """Extract subject, issuer, SANs, and expiry metrics from a peer cert dict."""
     if not cert:
@@ -197,11 +209,11 @@ def parse_peer_cert(
 
     ref_now = now or datetime.now(timezone.utc)
     subject = {
-        k: redact_text(v, allow_loopback=allow_loopback)
+        k: redact_text(v, allow_loopback=allow_loopback, allow_private=allow_private)
         for k, v in _flatten_rdn(cert.get("subject")).items()
     }
     issuer = {
-        k: redact_text(v, allow_loopback=allow_loopback)
+        k: redact_text(v, allow_loopback=allow_loopback, allow_private=allow_private)
         for k, v in _flatten_rdn(cert.get("issuer")).items()
     }
 
@@ -210,9 +222,9 @@ def parse_peer_cert(
         kind_str = str(kind)
         val_str = str(val)
         if kind_str.upper() in ("IP ADDRESS", "IP"):
-            val_str = redact_ip(val_str, allow_loopback=allow_loopback)
+            val_str = redact_ip(val_str, allow_loopback=allow_loopback, allow_private=allow_private)
         else:
-            val_str = redact_text(val_str, allow_loopback=allow_loopback)
+            val_str = redact_text(val_str, allow_loopback=allow_loopback, allow_private=allow_private)
         sans.append(f"{kind_str}:{val_str}")
 
     not_before_dt = parse_cert_datetime(str(cert.get("notBefore", "")))
@@ -251,10 +263,12 @@ def inspect_tls(
     verify: bool = True,
     fallback_unverified: bool = True,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
     """Connect over TLS and inspect certificate metadata, SANs, and expiry."""
     clean_host = (host or "").strip()
-    connect_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
+    validated_host, pinned_ip = validate_and_pin_ssrf_target(host, allow_loopback=allow_loopback)
+    connect_host = pinned_ip or validated_host
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise ValueError(f"Port must be between 1 and 65535, got {port!r}")
     timeout = validate_positive_timeout(timeout)
@@ -264,7 +278,7 @@ def inspect_tls(
         or any(tok in server_name.lower() for tok in ("%0d", "%0a", "%00", "%09"))
     ):
         raise ValueError("TLS server_name contains forbidden control characters.")
-    sni_host = (server_name or "").strip() or connect_host
+    sni_host = (server_name or "").strip() or validated_host
 
     def _connect(do_verify: bool) -> dict[str, Any]:
         ctx = ssl.create_default_context(cafile=cafile)
@@ -313,20 +327,20 @@ def inspect_tls(
     try:
         handshake = _connect(verify)
     except ssl.SSLCertVerificationError as exc:
-        verification_error = redact_text(str(exc), allow_loopback=allow_loopback)
+        verification_error = redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private)
         if fallback_unverified:
             try:
                 handshake = _connect(False)
             except OSError as inner_exc:
                 connection_error = redact_text(
-                    str(inner_exc), allow_loopback=allow_loopback
+                    str(inner_exc), allow_loopback=allow_loopback, allow_private=allow_private
                 )
     except (ssl.SSLError, OSError) as exc:
-        connection_error = redact_text(str(exc), allow_loopback=allow_loopback)
+        connection_error = redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private)
 
     if handshake is None:
         return {
-            "target": redact_text(clean_host, allow_loopback=allow_loopback),
+            "target": redact_text(clean_host, allow_loopback=allow_loopback, allow_private=allow_private),
             "port": port,
             "connected": False,
             "verified": False,
@@ -339,12 +353,13 @@ def inspect_tls(
             "tls_warnings": [],
             "tls_interception_detected": False,
             "tls_interception_vendor": None,
-            **parse_peer_cert({}, allow_loopback=allow_loopback),
+            **parse_peer_cert({}, allow_loopback=allow_loopback, allow_private=allow_private),
         }
 
     parsed = parse_peer_cert(
         handshake["peer_cert"],
         allow_loopback=allow_loopback,
+        allow_private=allow_private,
     )
     tls_warnings = classify_tls_weaknesses(
         handshake["protocol"],
@@ -354,6 +369,7 @@ def inspect_tls(
     interception_vendor = detect_tls_interception(
         parsed.get("issuer") or {},
         allow_loopback=allow_loopback,
+        allow_private=allow_private,
     )
     if interception_vendor:
         tls_warnings.append(
@@ -364,7 +380,7 @@ def inspect_tls(
     elif parsed.get("expiring_soon") is True:
         tls_warnings.append(f"Certificate expires soon ({parsed.get('days_remaining')} day(s) remaining).")
     return {
-        "target": redact_text(clean_host, allow_loopback=allow_loopback),
+        "target": redact_text(clean_host, allow_loopback=allow_loopback, allow_private=allow_private),
         "port": port,
         "connected": True,
         "verified": handshake["verified"],

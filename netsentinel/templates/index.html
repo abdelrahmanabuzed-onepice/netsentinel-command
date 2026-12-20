@@ -72,6 +72,10 @@
               <label for="dns-domain">Domain</label>
               <input id="dns-domain" type="text" placeholder="example.com" required>
             </div>
+            <div class="field">
+              <label for="dns-dkim">DKIM Selectors (Optional)</label>
+              <input id="dns-dkim" type="text" placeholder="default, google, selector1">
+            </div>
             <button class="btn-primary" type="submit">Audit DNS / MX / SPF / DMARC</button>
           </form>
 
@@ -155,6 +159,8 @@
             <div id="export-bar" class="actions-row hidden">
               <a id="export-html-link" class="btn-secondary" href="#" target="_blank" rel="noopener noreferrer">Export Obsidian HTML</a>
               <a id="export-json-link" class="btn-secondary" href="#" target="_blank" rel="noopener noreferrer">Export JSON</a>
+              <a id="export-md-link" class="btn-secondary" href="#" target="_blank" rel="noopener noreferrer">Export MD</a>
+              <a id="export-sarif-link" class="btn-secondary" href="#" target="_blank" rel="noopener noreferrer">Export SARIF</a>
             </div>
           </div>
           <pre id="diagnostic-output" class="result-output mono" aria-live="polite" aria-atomic="true">Ready. Select a diagnostic probe on the left.</pre>

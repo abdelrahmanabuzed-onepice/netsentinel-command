@@ -9,7 +9,13 @@ import socket
 from typing import Any, Optional, Sequence
 
 from netsentinel.config import DEFAULT_DNS_TIMEOUT
-from netsentinel.privacy import classify_ip, redact_ip, redact_text, validate_positive_timeout
+from netsentinel.privacy import (
+    classify_ip,
+    redact_ip,
+    redact_text,
+    sanitize_data,
+    validate_positive_timeout,
+)
 
 try:
     import dns.exception
@@ -33,7 +39,12 @@ def _normalize_txt(raw: str) -> str:
     return " ".join(text.split())
 
 
-def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+def parse_spf_record(
+    record: str,
+    *,
+    allow_loopback: bool = False,
+    allow_private: bool = False,
+) -> dict[str, Any]:
     """Parse and audit an SPF TXT record per RFC 7208."""
     cleaned = _normalize_txt(record)
     if not cleaned:
@@ -66,7 +77,7 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
             "broad_cidrs": [],
             "private_cidrs": [],
             "findings": ["Record does not start with 'v=spf1'."],
-            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
         }
 
     mechanisms: list[str] = []
@@ -197,16 +208,21 @@ def parse_spf_record(record: str, *, allow_loopback: bool = False) -> dict[str, 
         "score": score,
         "all_mechanism": all_mech,
         "dns_lookups": dns_lookups,
-        "mechanisms": [redact_text(m, allow_loopback=allow_loopback) for m in mechanisms],
-        "modifiers": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in modifiers.items()},
-        "broad_cidrs": [redact_text(c, allow_loopback=allow_loopback) for c in broad_cidrs],
-        "private_cidrs": [redact_text(c, allow_loopback=allow_loopback) for c in private_cidrs],
+        "mechanisms": [redact_text(m, allow_loopback=allow_loopback, allow_private=allow_private) for m in mechanisms],
+        "modifiers": {k: redact_text(v, allow_loopback=allow_loopback, allow_private=allow_private) for k, v in modifiers.items()},
+        "broad_cidrs": [redact_text(c, allow_loopback=allow_loopback, allow_private=allow_private) for c in broad_cidrs],
+        "private_cidrs": [redact_text(c, allow_loopback=allow_loopback, allow_private=allow_private) for c in private_cidrs],
         "findings": findings,
-        "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+        "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
     }
 
 
-def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+def parse_dmarc_record(
+    record: str,
+    *,
+    allow_loopback: bool = False,
+    allow_private: bool = False,
+) -> dict[str, Any]:
     """Parse and audit a DMARC TXT record per RFC 7489."""
     cleaned = _normalize_txt(record)
     if not cleaned:
@@ -259,7 +275,7 @@ def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str
             "ruf": [],
             "tags": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in tags.items()},
             "findings": ["DMARC record missing valid 'v=DMARC1' version tag."],
-            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
         }
 
     policy = tags.get("p", "").lower()
@@ -276,7 +292,7 @@ def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str
             "ruf": [],
             "tags": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in tags.items()},
             "findings": ["DMARC record missing valid enforcement policy 'p=' (none|quarantine|reject)."],
-            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
         }
 
     pct_raw = tags.get("pct", "100")
@@ -355,9 +371,9 @@ def parse_dmarc_record(record: str, *, allow_loopback: bool = False) -> dict[str
         "pct": pct,
         "rua": rua,
         "ruf": ruf,
-        "tags": {k: redact_text(v, allow_loopback=allow_loopback) for k, v in tags.items()},
+        "tags": {k: redact_text(v, allow_loopback=allow_loopback, allow_private=allow_private) for k, v in tags.items()},
         "findings": findings,
-        "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+        "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
     }
 
 
@@ -388,6 +404,7 @@ def parse_dkim_record(
     *,
     selector: str = "",
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
     """Parse and audit a DKIM TXT record per RFC 6376."""
     cleaned = _normalize_txt(record)
@@ -427,7 +444,7 @@ def parse_dkim_record(
             "key_bits": None,
             "flags": [],
             "findings": [f"Unsupported DKIM version 'v={redact_text(version, allow_loopback=allow_loopback)}' (expected DKIM1)."],
-            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
         }
 
     if "p" not in tags:
@@ -442,7 +459,7 @@ def parse_dkim_record(
             "key_bits": None,
             "flags": [],
             "findings": ["DKIM record is missing required 'p=' public key tag."],
-            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
         }
 
     key_type = tags.get("k", "rsa").lower() or "rsa"
@@ -462,7 +479,7 @@ def parse_dkim_record(
             "key_bits": 0,
             "flags": flags,
             "findings": ["Empty 'p=' tag: DKIM key is explicitly revoked and cannot sign mail."],
-            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
         }
 
     key_bits = _estimate_dkim_key_bits(key_type, pub_b64)
@@ -478,7 +495,7 @@ def parse_dkim_record(
             "key_bits": None,
             "flags": flags,
             "findings": ["Malformed base64 public key in 'p=' tag."],
-            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback),
+            "raw_record": redact_text(cleaned, allow_loopback=allow_loopback, allow_private=allow_private),
         }
 
     score = 100
@@ -513,7 +530,12 @@ def parse_dkim_record(
     }
 
 
-def parse_mta_sts_record(record: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+def parse_mta_sts_record(
+    record: str,
+    *,
+    allow_loopback: bool = False,
+    allow_private: bool = False,
+) -> dict[str, Any]:
     """Parse and audit an _mta-sts TXT record per RFC 8461."""
     cleaned = _normalize_txt(record)
     if not cleaned:
@@ -551,7 +573,12 @@ def parse_mta_sts_record(record: str, *, allow_loopback: bool = False) -> dict[s
     }
 
 
-def parse_bimi_record(record: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+def parse_bimi_record(
+    record: str,
+    *,
+    allow_loopback: bool = False,
+    allow_private: bool = False,
+) -> dict[str, Any]:
     """Parse and audit a default._bimi TXT record per the BIMI draft standard."""
     cleaned = _normalize_txt(record)
     if not cleaned:
@@ -650,6 +677,7 @@ def lookup_dns_records(
     resolver: Optional[Any] = None,
     timeout: float = DEFAULT_DNS_TIMEOUT,
     allow_loopback: bool = False,
+    allow_private: bool = False,
     dkim_selectors: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
     """Query DNS (A, AAAA, MX, NS, TXT) and audit SPF, DMARC, MTA-STS, BIMI, and optional DKIM selectors."""
@@ -747,7 +775,9 @@ def lookup_dns_records(
 
     spf_candidates = [t for t in txt_records if t.lower().startswith("v=spf1")]
     if spf_candidates:
-        spf_audit = parse_spf_record(spf_candidates[0], allow_loopback=allow_loopback)
+        spf_audit = parse_spf_record(
+            spf_candidates[0], allow_loopback=allow_loopback, allow_private=allow_private
+        )
         if len(spf_candidates) > 1:
             spf_audit["findings"].append(
                 f"Multiple SPF records detected ({len(spf_candidates)}); RFC 7208 permits only one."
@@ -756,12 +786,12 @@ def lookup_dns_records(
             spf_audit["valid"] = False
             spf_audit["status"] = "invalid"
     else:
-        spf_audit = parse_spf_record("", allow_loopback=allow_loopback)
+        spf_audit = parse_spf_record("", allow_loopback=allow_loopback, allow_private=allow_private)
 
     dmarc_candidates = [t for t in dmarc_txt_records if t.lower().startswith("v=dmarc1")]
     if dmarc_candidates:
         dmarc_audit = parse_dmarc_record(
-            dmarc_candidates[0], allow_loopback=allow_loopback
+            dmarc_candidates[0], allow_loopback=allow_loopback, allow_private=allow_private
         )
         if len(dmarc_candidates) > 1:
             dmarc_audit["findings"].append(
@@ -769,17 +799,19 @@ def lookup_dns_records(
             )
             dmarc_audit["score"] = max(0, dmarc_audit["score"] - 20)
     else:
-        dmarc_audit = parse_dmarc_record("", allow_loopback=allow_loopback)
+        dmarc_audit = parse_dmarc_record("", allow_loopback=allow_loopback, allow_private=allow_private)
 
     sts_candidates = [t for t in mta_sts_txt_records if "stsv1" in t.lower()]
     mta_sts_audit = parse_mta_sts_record(
         sts_candidates[0] if sts_candidates else (mta_sts_txt_records[0] if mta_sts_txt_records else ""),
         allow_loopback=allow_loopback,
+        allow_private=allow_private,
     )
     bimi_candidates = [t for t in bimi_txt_records if "bimi1" in t.lower()]
     bimi_audit = parse_bimi_record(
         bimi_candidates[0] if bimi_candidates else (bimi_txt_records[0] if bimi_txt_records else ""),
         allow_loopback=allow_loopback,
+        allow_private=allow_private,
     )
 
     overall_score = round((spf_audit["score"] + dmarc_audit["score"]) / 2)
@@ -802,7 +834,12 @@ def lookup_dns_records(
             else:
                 candidate = ""
             dkim_results.append(
-                parse_dkim_record(candidate, selector=sel, allow_loopback=allow_loopback)
+                parse_dkim_record(
+                    candidate,
+                    selector=sel,
+                    allow_loopback=allow_loopback,
+                    allow_private=allow_private,
+                )
             )
         valid_scores = [r["score"] for r in dkim_results if r["valid"]]
         found_count = sum(1 for r in dkim_results if r["present"])
@@ -818,15 +855,15 @@ def lookup_dns_records(
     result = {
         "domain": clean_domain,
         "records": {
-            "A": [redact_ip(ip, allow_loopback=allow_loopback) for ip in a_records],
-            "AAAA": [redact_ip(ip, allow_loopback=allow_loopback) for ip in aaaa_records],
+            "A": [redact_ip(ip, allow_loopback=allow_loopback, allow_private=allow_private) for ip in a_records],
+            "AAAA": [redact_ip(ip, allow_loopback=allow_loopback, allow_private=allow_private) for ip in aaaa_records],
             "MX": [
-                {"preference": m.get("preference", 0), "exchange": redact_text(str(m.get("exchange", "")), allow_loopback=allow_loopback)}
+                {"preference": m.get("preference", 0), "exchange": redact_text(str(m.get("exchange", "")), allow_loopback=allow_loopback, allow_private=allow_private)}
                 for m in mx_records
             ],
-            "NS": [redact_text(str(ns), allow_loopback=allow_loopback) for ns in ns_records],
+            "NS": [redact_text(str(ns), allow_loopback=allow_loopback, allow_private=allow_private) for ns in ns_records],
             "CAA": caa_records,
-            "TXT": [redact_text(t, allow_loopback=allow_loopback) for t in txt_records],
+            "TXT": [redact_text(t, allow_loopback=allow_loopback, allow_private=allow_private) for t in txt_records],
         },
         "spf": spf_audit,
         "dmarc": dmarc_audit,
@@ -837,4 +874,4 @@ def lookup_dns_records(
     }
     if dkim_summary is not None:
         result["dkim"] = dkim_summary
-    return result
+    return sanitize_data(result, allow_loopback=allow_loopback, allow_private=allow_private)

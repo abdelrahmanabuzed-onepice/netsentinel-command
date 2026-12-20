@@ -42,6 +42,7 @@ class ScanRepository:
         db_path: Optional[Path] = None,
         *,
         allow_loopback: bool = False,
+        allow_private: bool = False,
     ) -> None:
         self.db_path: Path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
         raw_db = str(self.db_path)
@@ -50,14 +51,15 @@ class ScanRepository:
             or is_symlink_or_reparse(self.db_path)
             or has_symlink_or_reparse_ancestor(self.db_path)
         ):
-            raise ValueError(f"Invalid or unsafe SQLite database path: {redact_text(raw_db, allow_loopback=allow_loopback)}")
+            raise ValueError(f"Invalid or unsafe SQLite database path: {redact_text(raw_db, allow_loopback=allow_loopback, allow_private=allow_private)}")
         self.allow_loopback: bool = allow_loopback
+        self.allow_private: bool = allow_private
         self.init_db()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         if is_symlink_or_reparse(self.db_path) or has_symlink_or_reparse_ancestor(self.db_path):
-            raise ValueError(f"Invalid or unsafe SQLite database path: {redact_text(str(self.db_path), allow_loopback=self.allow_loopback)}")
+            raise ValueError(f"Invalid or unsafe SQLite database path: {redact_text(str(self.db_path), allow_loopback=self.allow_loopback, allow_private=self.allow_private)}")
         conn = sqlite3.connect(str(self.db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -98,10 +100,12 @@ class ScanRepository:
         clean_target = redact_text(
             str(target).strip(),
             allow_loopback=self.allow_loopback,
+            allow_private=self.allow_private,
         )
         sanitized_payload = sanitize_data(
             dict(payload),
             allow_loopback=self.allow_loopback,
+            allow_private=self.allow_private,
         )
         created_at = datetime.now(timezone.utc).isoformat()
         payload_json = json.dumps(sanitized_payload, ensure_ascii=False)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 import ipaddress
+import re
 import socket
 import threading
 import time
@@ -19,6 +20,7 @@ from netsentinel.config import (
 from netsentinel.privacy import (
     redact_ip,
     redact_text,
+    validate_and_pin_ssrf_target,
     validate_positive_timeout,
     validate_ssrf_target,
 )
@@ -91,7 +93,12 @@ def parse_port_spec(spec: str) -> list[int]:
 
     if not ports:
         raise ValueError("No valid ports parsed from specification.")
+    if len(ports) > 10000:
+        raise ValueError(f"Total parsed ports ({len(ports)}) exceeds 10000-port safety limit.")
     return sorted(ports)
+
+
+_CTRL_CHARS_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
 
 def _guess_service(port: int) -> str:
@@ -103,16 +110,16 @@ def _guess_service(port: int) -> str:
         return "unknown"
 
 
-def _clean_banner(raw: bytes, allow_loopback: bool) -> str:
+def _clean_banner(raw: bytes, allow_loopback: bool, allow_private: bool = False) -> str:
     if not raw:
         return ""
-    text = raw.decode("utf-8", errors="replace")
+    text = _CTRL_CHARS_RE.sub("", raw.decode("utf-8", errors="replace"))
     # Collapse control chars except newlines, keep first meaningful lines
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     joined = " | ".join(lines[:4])
     if len(joined) > 240:
         joined = joined[:237] + "..."
-    return redact_text(joined, allow_loopback=allow_loopback)
+    return redact_text(joined, allow_loopback=allow_loopback, allow_private=allow_private)
 
 
 def resolve_host_ip(host: str) -> str:
@@ -148,13 +155,14 @@ def _grab_banner(
     timeout: float,
     banner_bytes: int,
     allow_loopback: bool,
+    allow_private: bool = False,
 ) -> str:
     passive_timeout = max(0.1, min(timeout, 0.45))
     sock.settimeout(passive_timeout)
     try:
         data = sock.recv(banner_bytes)
         if data:
-            return _clean_banner(data, allow_loopback=allow_loopback)
+            return _clean_banner(data, allow_loopback=allow_loopback, allow_private=allow_private)
     except socket.timeout:
         pass
     except OSError:
@@ -167,7 +175,7 @@ def _grab_banner(
         probe = f"HEAD / HTTP/1.0\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n".encode("ascii", errors="ignore")
         sock.sendall(probe)
         data = sock.recv(banner_bytes)
-        return _clean_banner(data, allow_loopback=allow_loopback)
+        return _clean_banner(data, allow_loopback=allow_loopback, allow_private=allow_private)
     except (socket.timeout, OSError):
         return ""
 
@@ -180,6 +188,7 @@ def scan_port(
     grab_banner: bool = True,
     banner_bytes: int = DEFAULT_BANNER_BYTES,
     allow_loopback: bool = False,
+    allow_private: bool = False,
     http_host: Optional[str] = None,
 ) -> PortResult:
     """Probe a single TCP port with explicit timeout and optional banner grab."""
@@ -187,7 +196,8 @@ def scan_port(
         raise ValueError(f"Port must be between 1 and 65535, got {port!r}")
     timeout = validate_positive_timeout(timeout)
 
-    connect_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
+    clean_host, pinned_ip = validate_and_pin_ssrf_target(host, allow_loopback=allow_loopback)
+    connect_host = pinned_ip or clean_host
     if http_host is not None and (
         not isinstance(http_host, str) or any(ch in http_host for ch in ("\r", "\n", "\x00", "\t"))
     ):
@@ -203,10 +213,11 @@ def scan_port(
         if grab_banner:
             banner = _grab_banner(
                 sock,
-                host=http_host or connect_host,
+                host=http_host or clean_host,
                 timeout=timeout,
                 banner_bytes=banner_bytes,
                 allow_loopback=allow_loopback,
+                allow_private=allow_private,
             )
         return PortResult(
             port=port,
@@ -243,7 +254,7 @@ def scan_port(
             service=service,
             banner="",
             latency_ms=elapsed_ms,
-            error=redact_text(str(exc), allow_loopback=allow_loopback),
+            error=redact_text(str(exc), allow_loopback=allow_loopback, allow_private=allow_private),
         )
     finally:
         if sock is not None:
@@ -262,10 +273,11 @@ def scan_ports(
     grab_banner: bool = True,
     stop_event: Optional[threading.Event] = None,
     allow_loopback: bool = False,
+    allow_private: bool = False,
 ) -> dict[str, Any]:
     """Concurrently scan multiple TCP ports on target host."""
     timeout = validate_positive_timeout(timeout)
-    clean_host = validate_ssrf_target(host, allow_loopback=allow_loopback)
+    clean_host, pinned_ip = validate_and_pin_ssrf_target(host, allow_loopback=allow_loopback)
 
     raw_ports = ports if ports is not None else DEFAULT_SCAN_PORTS
     target_set: set[int] = set()
@@ -276,16 +288,20 @@ def scan_ports(
     target_ports = sorted(target_set)
     if not target_ports:
         raise ValueError("At least one port must be provided.")
+    if len(target_ports) > 10000:
+        raise ValueError(f"Total ports ({len(target_ports)}) exceeds 10000-port safety limit.")
     for p in target_ports:
         if not (1 <= p <= 65535):
             raise ValueError(f"Invalid port: {p}")
 
-    resolved_ip = ""
+    resolved_ip = pinned_ip
     resolve_error: Optional[str] = None
-    try:
-        resolved_ip = resolve_host_ip(clean_host)
-    except OSError as exc:
-        resolve_error = redact_text(str(exc), allow_loopback=allow_loopback)
+    if not resolved_ip:
+        resolve_error = redact_text(
+            f"Unable to resolve host: {clean_host}",
+            allow_loopback=allow_loopback,
+            allow_private=allow_private,
+        )
 
     if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
         raise ValueError(f"max_workers must be a positive integer, got {max_workers!r}")
@@ -307,6 +323,7 @@ def scan_ports(
                     timeout=timeout,
                     grab_banner=grab_banner,
                     allow_loopback=allow_loopback,
+                    allow_private=allow_private,
                     http_host=clean_host,
                 )
                 futures[fut] = port
@@ -323,8 +340,8 @@ def scan_ports(
     open_ports = [r.to_dict() for r in results if r.state == "open"]
 
     return {
-        "target": redact_text(clean_host, allow_loopback=allow_loopback),
-        "resolved_ip": redact_ip(resolved_ip, allow_loopback=allow_loopback) if resolved_ip else "",
+        "target": redact_text(clean_host, allow_loopback=allow_loopback, allow_private=allow_private),
+        "resolved_ip": redact_ip(resolved_ip, allow_loopback=allow_loopback, allow_private=allow_private) if resolved_ip else "",
         "error": resolve_error,
         "total_scanned": len(results),
         "open_count": len(open_ports),

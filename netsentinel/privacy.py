@@ -300,8 +300,12 @@ def _check_resolved_ip_ssrf(addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
         raise ValueError("Loopback IP blocked unless allow_loopback=True.")
 
 
-def validate_ssrf_target(host: str, *, allow_loopback: bool = False) -> str:
-    """Block CRLF/NUL injection, cloud IMDS hosts/IPs, unspecified IPs, loopback when disallowed, and DNS rebinding."""
+def validate_and_pin_ssrf_target(
+    host: str,
+    *,
+    allow_loopback: bool = False,
+) -> tuple[str, str]:
+    """Validate SSRF guards once and return (clean_host, pinned_ip_or_empty)."""
     raw_host = host if isinstance(host, str) else ""
     low_host = raw_host.lower()
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_host) or any(
@@ -326,7 +330,8 @@ def validate_ssrf_target(host: str, *, allow_loopback: bool = False) -> str:
     try:
         addr = ipaddress.ip_address(ip_literal)
         _check_resolved_ip_ssrf(addr, allow_loopback=allow_loopback)
-        return unbracketed
+        pinned = unbracketed if "%" in unbracketed else str(addr)
+        return unbracketed, pinned
     except ValueError as exc:
         if "Refusing" in str(exc) or "blocked" in str(exc):
             raise
@@ -339,21 +344,31 @@ def validate_ssrf_target(host: str, *, allow_loopback: bool = False) -> str:
         alt_addr = None
     if alt_addr is not None:
         _check_resolved_ip_ssrf(alt_addr, allow_loopback=allow_loopback)
-        return unbracketed
+        return unbracketed, str(alt_addr)
 
-    if low != "localhost":
+    pinned_ip = ""
+    try:
+        infos = socket.getaddrinfo(unbracketed, None, type=socket.SOCK_STREAM)
+    except OSError:
+        infos = []
+    for info in infos:
+        raw_addr = str(info[4][0]).split("%", 1)[0]
         try:
-            infos = socket.getaddrinfo(unbracketed, None, type=socket.SOCK_STREAM)
-        except OSError:
-            infos = []
-        for info in infos:
-            raw_addr = str(info[4][0]).split("%", 1)[0]
-            try:
-                resolved = ipaddress.ip_address(raw_addr)
-            except ValueError:
-                continue
-            _check_resolved_ip_ssrf(resolved, allow_loopback=allow_loopback)
-    return unbracketed
+            resolved = ipaddress.ip_address(raw_addr)
+        except ValueError:
+            continue
+        _check_resolved_ip_ssrf(resolved, allow_loopback=allow_loopback)
+        if not pinned_ip:
+            pinned_ip = str(info[4][0])
+    if not pinned_ip and low == "localhost":
+        pinned_ip = "127.0.0.1"
+    return unbracketed, pinned_ip
+
+
+def validate_ssrf_target(host: str, *, allow_loopback: bool = False) -> str:
+    """Block CRLF/NUL injection, cloud IMDS hosts/IPs, unspecified IPs, loopback when disallowed, and DNS rebinding."""
+    clean_host, _ = validate_and_pin_ssrf_target(host, allow_loopback=allow_loopback)
+    return clean_host
 
 
 def validate_positive_timeout(value: float, *, label: str = "Timeout") -> float:

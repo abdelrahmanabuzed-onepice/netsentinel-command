@@ -9,6 +9,8 @@
   const exportBar = document.getElementById("export-bar");
   const exportHtmlLink = document.getElementById("export-html-link");
   const exportJsonLink = document.getElementById("export-json-link");
+  const exportMdLink = document.getElementById("export-md-link");
+  const exportSarifLink = document.getElementById("export-sarif-link");
   const historyBody = document.getElementById("history-body");
 
   let activeMode = "ports";
@@ -85,6 +87,8 @@
       exportBar.classList.remove("hidden");
       exportHtmlLink.href = `/api/scans/${data.scan_id}/export?format=html`;
       exportJsonLink.href = `/api/scans/${data.scan_id}/export?format=json`;
+      if (exportMdLink) exportMdLink.href = `/api/scans/${data.scan_id}/export?format=md`;
+      if (exportSarifLink) exportSarifLink.href = `/api/scans/${data.scan_id}/export?format=sarif`;
     } else {
       exportBar.classList.add("hidden");
     }
@@ -101,6 +105,8 @@
     exportBar.classList.add("hidden");
     exportHtmlLink.href = "#";
     exportJsonLink.href = "#";
+    if (exportMdLink) exportMdLink.href = "#";
+    if (exportSarifLink) exportSarifLink.href = "#";
     outputEl.textContent = `Error: ${err.message}`;
   }
 
@@ -211,8 +217,14 @@
   document.getElementById("form-dns").addEventListener("submit", async (e) => {
     e.preventDefault();
     const domain = document.getElementById("dns-domain").value.trim();
+    const dkimEl = document.getElementById("dns-dkim");
+    const dkimRaw = dkimEl ? dkimEl.value.trim() : "";
+    const payload = { domain };
+    if (dkimRaw) {
+      payload.dkim_selectors = dkimRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    }
     try {
-      const data = await postJson("/api/audit/dns", { domain });
+      const data = await postJson("/api/audit/dns", payload);
       const safeDomain = (data.result && data.result.domain) || domain;
       updateResultView("dns", safeDomain, data);
       await loadHistory();
