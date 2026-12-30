@@ -3,6 +3,9 @@
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776ab)](https://www.python.org/)
 [![FastAPI + SQLite WAL](https://img.shields.io/badge/HUD-FastAPI_WAL-0ea5e9)](netsentinel/templates/index.html)
 [![Portfolio Hub](https://img.shields.io/badge/Portfolio-NetSentinel-34d399)](https://abdelrahmanabuzed-onepice.github.io/#netsentinel-command)
+[![3-in-1 Starter Kit](https://img.shields.io/badge/Gumroad-3--in--1_Starter_Bundle_%2424-ff90e8?logo=gumroad&logoColor=black)](https://abuzed17.gumroad.com/l/fastapi-obsidian-hud-playwright-qa-starter-bundle)
+
+> **3-in-1 Commercial Starter Bundle:** Get `NetSentinel Command` + `QA Playwright Starter` + `LocalAI Bench Studio` packaged with commercial license & quickstart on **[Gumroad](https://abuzed17.gumroad.com/l/fastapi-obsidian-hud-playwright-qa-starter-bundle)**.
 
 **NetSentinel Command** is a Python 3.9+ Network & Protocol Diagnostics Command Center featuring a dark Obsidian & Gold (`#0f172a` / `#1e293b` / `#d4af37`, `#e2e8f0` text) FastAPI web HUD and CLI, engineered with packaged templates/static assets, SQLite WAL persistence, SSRF + DNS-pinning protection, and strict public IP privacy redaction.
 
